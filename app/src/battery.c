@@ -94,8 +94,8 @@ static int zmk_battery_update(const struct device *battery) {
     if (last_state_of_charge != state_of_charge.val1) {
         last_state_of_charge = state_of_charge.val1;
 
-        rc = raise_zmk_battery_state_changed(
-            (struct zmk_battery_state_changed){.state_of_charge = last_state_of_charge});
+        rc = raise_zmk_battery_state_changed((struct zmk_battery_state_changed){
+            .state_of_charge = last_state_of_charge, .charge_state = zmk_battery_charge_state()});
 
         if (rc != 0) {
             LOG_ERR("Failed to raise battery state changed event: %d", rc);
@@ -128,6 +128,14 @@ static void zmk_battery_work(struct k_work *work) {
 }
 
 K_WORK_DEFINE(battery_work, zmk_battery_work);
+
+void zmk_battery_update_now(void) {
+    if (!device_is_ready(battery)) {
+        return;
+    }
+
+    k_work_submit_to_queue(zmk_workqueue_lowprio_work_q(), &battery_work);
+}
 
 static void zmk_battery_timer(struct k_timer *timer) {
     k_work_submit_to_queue(zmk_workqueue_lowprio_work_q(), &battery_work);
