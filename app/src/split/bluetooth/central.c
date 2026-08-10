@@ -60,6 +60,7 @@ struct peripheral_slot {
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING)
     struct bt_gatt_subscribe_params batt_lvl_status_subscribe_params;
+    struct bt_gatt_read_params batt_lvl_status_read_params;
     enum zmk_battery_charge_state charge_state;
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
@@ -512,6 +513,9 @@ static enum zmk_battery_charge_state bls_to_zmk_charge_state(uint8_t bls_state) 
     }
 }
 
+static void battery_level_status_parse_and_raise(struct bt_conn *conn, const void *data,
+                                                 uint16_t length);
+
 static uint8_t
 split_central_battery_level_status_notify_func(struct bt_conn *conn,
                                                struct bt_gatt_subscribe_params *params,
@@ -529,9 +533,22 @@ split_central_battery_level_status_notify_func(struct bt_conn *conn,
         return BT_GATT_ITER_STOP;
     }
 
+    battery_level_status_parse_and_raise(conn, data, length);
+
+    return BT_GATT_ITER_CONTINUE;
+}
+
+static void battery_level_status_parse_and_raise(struct bt_conn *conn, const void *data,
+                                                 uint16_t length) {
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    if (!slot) {
+        LOG_ERR("No peripheral state found for connection");
+        return;
+    }
+
     if (length < BLS_MIN_LENGTH) {
         LOG_ERR("Truncated battery level status received (%u bytes)", length);
-        return BT_GATT_ITER_CONTINUE;
+        return;
     }
 
     uint16_t power_state = sys_get_le16((const uint8_t *)data + BLS_POWER_STATE_OFFSET);
@@ -557,7 +574,29 @@ split_central_battery_level_status_notify_func(struct bt_conn *conn,
 
     k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
     k_work_submit(&peripheral_event_work);
+}
 
+static uint8_t
+split_central_battery_level_status_read_func(struct bt_conn *conn, uint8_t err,
+                                             struct bt_gatt_read_params *params, const void *data,
+                                             uint16_t length) {
+    if (err > 0) {
+        LOG_ERR("Error during reading peripheral battery level status: %u", err);
+        return BT_GATT_ITER_STOP;
+    }
+
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    if (!slot) {
+        LOG_ERR("No peripheral state found for connection");
+        return BT_GATT_ITER_CONTINUE;
+    }
+
+    if (!data) {
+        LOG_DBG("[READ COMPLETED]");
+        return BT_GATT_ITER_STOP;
+    }
+
+    battery_level_status_parse_and_raise(conn, data, length);
     return BT_GATT_ITER_CONTINUE;
 }
 
@@ -735,6 +774,15 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             // The characteristic is indicated rather than notified.
             slot->batt_lvl_status_subscribe_params.value = BT_GATT_CCC_INDICATE;
             split_central_subscribe(conn, &slot->batt_lvl_status_subscribe_params);
+
+            // BLS only pushes on change, so read the initial value once after
+            // subscribing — otherwise a half that is already charging before
+            // this connection would never report it.
+            slot->batt_lvl_status_read_params.func = split_central_battery_level_status_read_func;
+            slot->batt_lvl_status_read_params.handle_count = 1;
+            slot->batt_lvl_status_read_params.single.handle = bt_gatt_attr_value_handle(attr);
+            slot->batt_lvl_status_read_params.single.offset = 0;
+            bt_gatt_read(conn, &slot->batt_lvl_status_read_params);
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_CHARGE_STATE_FETCHING) */
         }
         break;
