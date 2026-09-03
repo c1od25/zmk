@@ -912,6 +912,11 @@ static int start_scanning(void) {
     int err = bt_le_scan_start(BT_LE_SCAN_PASSIVE, split_central_device_found);
     if (err < 0) {
         LOG_ERR("Scanning failed to start (err %d)", err);
+        // Clear the stale flag so a later retry (e.g. after a connection is
+        // established and BT_DEV_INITIATING is cleared) can actually scan
+        // again. Without this, the second peripheral of a split is never
+        // found after a central reset (the "only one half reconnects" bug).
+        is_scanning = false;
         return err;
     }
 
