@@ -1,11 +1,12 @@
 # Copyright (c) 2022 The ZMK Contributors
 # SPDX-License-Identifier: MIT
 
-if (NOT CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+if (CONFIG_ZMK_SPLIT_DUAL_ROLE)
+  target_sources(app PRIVATE service.c peripheral.c central.c)
+elseif (NOT CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
   target_sources(app PRIVATE service.c)
   target_sources(app PRIVATE peripheral.c)
-endif()
-if (CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+else()
   target_sources(app PRIVATE central.c)
 endif()
 

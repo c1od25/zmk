@@ -9,6 +9,14 @@ if ZMK_SPLIT
 config ZMK_SPLIT_ROLE_CENTRAL
     bool "Split central device"
 
+config ZMK_SPLIT_DUAL_ROLE
+    bool "Runtime switchable split role"
+    depends on ZMK_SPLIT_BLE || ZMK_SPLIT_WIRED
+    help
+      Compile both central and peripheral split code paths into one image and
+      select the active role at runtime. When enabled, ZMK_SPLIT_ROLE_CENTRAL
+      must remain disabled; the initial role is peripheral until switched.
+
 config ZMK_SPLIT_BLE
     bool "BLE Split"
     default y

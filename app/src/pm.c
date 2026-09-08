@@ -92,7 +92,8 @@ int zmk_pm_soft_off(void) {
     size_t device_count;
     const struct device *devs;
 
-#if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) ||                  \
+    IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
     zmk_endpoint_clear_reports();
     // Need to sleep to give any other threads a chance so submit endpoint data.
     k_sleep(K_MSEC(100));

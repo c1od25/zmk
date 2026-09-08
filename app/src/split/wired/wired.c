@@ -139,7 +139,7 @@ void zmk_split_wired_async_tx(struct zmk_split_wired_async_state *state) {
         gpio_pin_set_dt(state->dir_gpio, 1);
     }
 
-#if !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) || IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
     LOG_DBG("Sending %d", claim_len);
 #endif
     int err = uart_tx(state->uart, buf, claim_len, SYS_FOREVER_US);

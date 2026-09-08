@@ -2,5 +2,11 @@
 # SPDX-License-Identifier: MIT
 
 target_sources(app PRIVATE wired.c)
-target_sources_ifdef(CONFIG_ZMK_SPLIT_ROLE_CENTRAL app PRIVATE central.c)
-target_sources_ifndef(CONFIG_ZMK_SPLIT_ROLE_CENTRAL app PRIVATE peripheral.c)
+
+if (CONFIG_ZMK_SPLIT_DUAL_ROLE)
+  target_sources(app PRIVATE central.c peripheral.c)
+elseif (CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+  target_sources(app PRIVATE central.c)
+else()
+  target_sources(app PRIVATE peripheral.c)
+endif()

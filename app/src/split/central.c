@@ -9,6 +9,7 @@
 #include <zmk/stdlib.h>
 #include <zmk/split/transport/central.h>
 #include <zmk/split/central.h>
+#include <zmk/split/role.h>
 #include <zmk/hid_indicators_types.h>
 #include <zmk/pointing/input_split.h>
 
@@ -168,6 +169,11 @@ static int select_first_available_transport(void) {
     // One that's available, and enable it. Any transport that
     // Doesn't support `get_status` is assumed to be always
     // available and fully connected.
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (!zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
     STRUCT_SECTION_FOREACH(zmk_split_transport_central, t) {
         if (!t->api->get_status || t->api->get_status().available) {
 
@@ -211,6 +217,17 @@ static int transport_status_changed_cb(const struct zmk_split_transport_central 
 
     return 0;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+int zmk_split_central_transport_refresh(void) {
+    int rc = select_first_available_transport();
+    if (rc == -ENODEV && active_transport && active_transport->api->set_enabled) {
+        active_transport->api->set_enabled(false);
+        active_transport = NULL;
+    }
+    return rc;
+}
+#endif
 
 static int central_init(void) {
     STRUCT_SECTION_FOREACH(zmk_split_transport_central, t) {

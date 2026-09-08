@@ -133,7 +133,9 @@ menu "Output Types"
 
 config ZMK_USB
     bool "USB"
-    depends on (!ZMK_SPLIT || (ZMK_SPLIT && ZMK_SPLIT_ROLE_CENTRAL))
+    # lab fork: 放行 split dual-role 板启用 USB（lab_esb_v1 左半区调试用 CDC ACM 串口；
+    # peripheral 角色下 keymap 不运行，USB HID 不产生键码）
+    depends on (!ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL || ZMK_SPLIT_DUAL_ROLE)
     select USB
     select USB_DEVICE_STACK
     select USB_DEVICE_HID

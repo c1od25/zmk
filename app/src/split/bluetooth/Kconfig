@@ -25,7 +25,7 @@ config ZMK_SPLIT_ROLE_CENTRAL
 config BT_ATT_TX_COUNT
     default 10 if ZMK_SPLIT_ROLE_CENTRAL
 
-if ZMK_SPLIT_ROLE_CENTRAL
+if ZMK_SPLIT_ROLE_CENTRAL || ZMK_SPLIT_DUAL_ROLE
 
 config ZMK_SPLIT_BLE_CENTRAL_PERIPHERALS
     int "Number of peripherals that will connect to the central."

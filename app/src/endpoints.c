@@ -11,6 +11,7 @@
 
 #include <zmk/ble.h>
 #include <zmk/endpoints.h>
+#include <zmk/split/role.h>
 #include <zmk/hid.h>
 #include <dt-bindings/zmk/hid_usage_pages.h>
 #include <zmk/usb_hid.h>
@@ -248,6 +249,9 @@ static int send_consumer_report(void) {
 }
 
 int zmk_endpoint_send_report(uint16_t usage_page) {
+    if (!zmk_split_role_is_central()) {
+        return 0;
+    }
     LOG_DBG("usage page 0x%02X", usage_page);
     switch (usage_page) {
     case HID_USAGE_KEY:
@@ -263,6 +267,9 @@ int zmk_endpoint_send_report(uint16_t usage_page) {
 
 #if IS_ENABLED(CONFIG_ZMK_POINTING)
 int zmk_endpoint_send_mouse_report() {
+    if (!zmk_split_role_is_central()) {
+        return 0;
+    }
     switch (current_instance.transport) {
     case ZMK_TRANSPORT_NONE:
         return 0;
