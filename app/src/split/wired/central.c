@@ -24,6 +24,9 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/behavior.h>
 #include <zmk/sensors.h>
 #include <zmk/split/transport/central.h>
+#include <zmk/split/role.h>
+
+__weak bool lab_mode_wired_transport_available(void) { return true; }
 #include <zmk/event_manager.h>
 #include <zmk/events/position_state_changed.h>
 #include <zmk/events/sensor_event.h>
@@ -419,6 +422,13 @@ split_central_wired_set_status_callback(zmk_split_transport_central_status_chang
 }
 
 static struct zmk_split_transport_status split_central_wired_get_status() {
+    if (!lab_mode_wired_transport_available()) {
+        return (struct zmk_split_transport_status){
+            .available = false,
+            .enabled = false,
+            .connections = ZMK_SPLIT_TRANSPORT_CONNECTIONS_STATUS_DISCONNECTED,
+        };
+    }
     int detected = gpio_pin_get_dt(&detect_gpio);
     if (detected > 0) {
         return (struct zmk_split_transport_status){

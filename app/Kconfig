@@ -173,6 +173,13 @@ menuconfig ZMK_BLE
 
 if ZMK_BLE
 
+config ZMK_BLE_HID
+    bool "BLE HID over GATT host service"
+    default y
+    help
+      Enable the host-facing HOGP service and host BLE advertising data.
+      Disable this on a split-only BLE peripheral.
+
 config ZMK_BLE_EXPERIMENTAL_CONN
     bool "Experimental BLE connection changes"
     help

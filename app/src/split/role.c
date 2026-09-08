@@ -7,24 +7,34 @@
 
 #include <errno.h>
 
-static bool central_role;
+static atomic_t central_role;
+static atomic_t role_change_in_progress;
 
-bool zmk_split_role_is_central(void) { return central_role; }
+bool zmk_split_role_is_central(void) { return atomic_get(&central_role) != 0; }
 
 int zmk_split_role_set_central(bool central) {
-    if (central_role == central) {
+    if (zmk_split_role_is_central() == central) {
         return 0;
     }
 
-    central_role = central;
+    /* Refresh callbacks can synchronously re-enter role selection. */
+    if (!atomic_cas(&role_change_in_progress, 0, 1)) {
+        return -EALREADY;
+    }
+
+    atomic_set(&central_role, central);
 
     extern int zmk_split_central_transport_refresh(void);
     extern int zmk_split_peripheral_transport_refresh(void);
 
     // Refresh both sides: the now-active role selects its first available
     // transport, and the now-inactive role releases whatever it held.
-    zmk_split_central_transport_refresh();
-    zmk_split_peripheral_transport_refresh();
+    int rc = zmk_split_central_transport_refresh();
+    int peripheral_rc = zmk_split_peripheral_transport_refresh();
+    atomic_set(&role_change_in_progress, 0);
 
-    return 0;
+    if (rc < 0 && rc != -ENODEV) {
+        return rc;
+    }
+    return peripheral_rc < 0 && peripheral_rc != -ENODEV ? peripheral_rc : 0;
 }

@@ -562,8 +562,6 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
         if (bt_uuid_cmp(chrc_uuid, BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_POSITION_STATE_UUID)) ==
             0) {
             LOG_DBG("Found position state characteristic");
-            slot->subscribe_params.disc_params = &slot->sub_discover_params;
-            slot->subscribe_params.end_handle = slot->discover_params.end_handle;
             slot->subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->subscribe_params.notify = split_central_notify_func;
             slot->subscribe_params.value = BT_GATT_CCC_NOTIFY;
@@ -1218,14 +1216,16 @@ static int split_central_bt_set_enabled(bool enabled) {
         }
 
         for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
-            if (peripherals[i].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+            if (peripherals[i].state == PERIPHERAL_SLOT_STATE_OPEN) {
                 continue;
             }
-
-            err = bt_conn_disconnect(peripherals[i].conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-            if (err < 0) {
-                LOG_WRN("Failed to disconnect a peripheral (%d)", err);
+            if (peripherals[i].conn != NULL) {
+                err = bt_conn_disconnect(peripherals[i].conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                if (err < 0) {
+                    LOG_WRN("Failed to disconnect a peripheral (%d)", err);
+                }
             }
+            release_peripheral_slot(i);
         }
 
         return 0;

@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/sys/atomic.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,7 +28,7 @@ static inline int zmk_split_role_set_central(bool central) {
 
 #else
 
-static inline bool zmk_split_role_is_central(void) { return false; }
+static inline bool zmk_split_role_is_central(void) { return true; }
 static inline int zmk_split_role_set_central(bool central) {
     ARG_UNUSED(central);
     return 0;

@@ -143,8 +143,11 @@ int zmk_split_peripheral_transport_refresh(void) {
     int rc = select_first_available_transport();
     if (rc == -ENODEV && peripheral_active_transport &&
         peripheral_active_transport->api->set_enabled) {
-        peripheral_active_transport->api->set_enabled(false);
+        int disable_rc = peripheral_active_transport->api->set_enabled(false);
         peripheral_active_transport = NULL;
+        if (disable_rc < 0) {
+            return disable_rc;
+        }
     }
     return rc;
 }

@@ -222,8 +222,11 @@ static int transport_status_changed_cb(const struct zmk_split_transport_central 
 int zmk_split_central_transport_refresh(void) {
     int rc = select_first_available_transport();
     if (rc == -ENODEV && active_transport && active_transport->api->set_enabled) {
-        active_transport->api->set_enabled(false);
+        int disable_rc = active_transport->api->set_enabled(false);
         active_transport = NULL;
+        if (disable_rc < 0) {
+            return disable_rc;
+        }
     }
     return rc;
 }
