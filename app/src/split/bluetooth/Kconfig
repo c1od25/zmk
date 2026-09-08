@@ -21,6 +21,13 @@ config ZMK_SPLIT_ROLE_CENTRAL
     select BT_GATT_AUTO_DISCOVER_CCC
     select BT_SCAN_WITH_IDENTITY
 
+# Dual-role builds include central.c even when booting as a peripheral.
+config ZMK_SPLIT_DUAL_ROLE
+    select BT_CENTRAL
+    select BT_GATT_CLIENT
+    select BT_GATT_AUTO_DISCOVER_CCC
+    select BT_SCAN_WITH_IDENTITY
+
 # Bump this value needed for concurrent GATT discovery of splits
 config BT_ATT_TX_COUNT
     default 10 if ZMK_SPLIT_ROLE_CENTRAL
