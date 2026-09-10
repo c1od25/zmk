@@ -36,6 +36,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 static int start_scanning(void);
 
+/* Lab RF24 module overrides this to gate the BLE split transport by the active
+ * mode. Weak default keeps upstream split behaviour for builds without it. */
+__weak bool lab_mode_ble_transport_available(void) { return true; }
+
 #define POSITION_STATE_DATA_LEN 16
 
 enum peripheral_slot_state {
@@ -562,6 +566,8 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
         if (bt_uuid_cmp(chrc_uuid, BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_POSITION_STATE_UUID)) ==
             0) {
             LOG_DBG("Found position state characteristic");
+            slot->subscribe_params.disc_params = &slot->sub_discover_params;
+            slot->subscribe_params.end_handle = slot->discover_params.end_handle;
             slot->subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->subscribe_params.notify = split_central_notify_func;
             slot->subscribe_params.value = BT_GATT_CCC_NOTIFY;
@@ -1254,7 +1260,8 @@ static struct zmk_split_transport_status split_central_bt_get_status() {
     }
 
     return (struct zmk_split_transport_status){
-        .available = !IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START) && settings_loaded,
+        .available = lab_mode_ble_transport_available() &&
+                     !IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START) && settings_loaded,
         .enabled = is_enabled,
         .connections = conn_status,
     };

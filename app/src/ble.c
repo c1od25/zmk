@@ -178,6 +178,7 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
     advertising_status = ZMK_ADV_CONN;
 
 int update_advertising(void) {
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
     int err = 0;
     bt_addr_le_t *addr;
     struct bt_conn *conn;
@@ -220,6 +221,16 @@ int update_advertising(void) {
     }
 
     return 0;
+#else
+    /* Split-only peripheral (ZMK_BLE_HID=n, e.g. the right half): the host HID
+     * advertising is disabled, and with CONFIG_BT_EXT_ADV off there is only one
+     * legacy advertising instance. Starting host advertising here makes
+     * split/bluetooth/peripheral.c's own bt_le_adv_start() fail with -EALREADY,
+     * so the half never advertises the split service and its central can never
+     * discover it. Leave the advertising instance entirely to the split
+     * peripheral transport. */
+    return 0;
+#endif
 };
 
 static void update_advertising_callback(struct k_work *work) { update_advertising(); }

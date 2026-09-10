@@ -38,6 +38,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/ble.h>
 #include <zmk/split/bluetooth/uuid.h>
 
+/* Lab RF24 module overrides this to gate the BLE split transport by the active
+ * mode. Weak default keeps upstream split behaviour for builds without it. */
+__weak bool lab_mode_ble_transport_available(void) { return true; }
+
 static const struct bt_data zmk_ble_ad[] = {
     BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
     BT_DATA_BYTES(BT_DATA_UUID16_SOME, 0x0f, 0x18 /* Battery Service */
@@ -206,7 +210,8 @@ static bool settings_loaded = false;
 
 static struct zmk_split_transport_status split_peripheral_bt_get_status(void) {
     return (struct zmk_split_transport_status){
-        .available = !IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START) && settings_loaded,
+        .available = lab_mode_ble_transport_available() &&
+                     !IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START) && settings_loaded,
         .enabled = enabled,
         .connections = zmk_split_bt_peripheral_is_connected()
                            ? ZMK_SPLIT_TRANSPORT_CONNECTIONS_STATUS_ALL_CONNECTED
@@ -269,7 +274,13 @@ static struct settings_handler ble_peripheral_settings_handler = {
 static int zmk_peripheral_ble_init(void) {
     int err = bt_enable(NULL);
 
-    if (err) {
+    /* ble.c's zmk_ble_init() also calls bt_enable(); whichever runs first
+     * enables the stack and the other gets -EALREADY. Bailing out here would
+     * skip settings_register() below, leaving settings_loaded false and the
+     * split peripheral transport permanently unavailable (get_status() then
+     * always reports available=false), so the half never advertises and its
+     * central can never discover it. Match zmk_ble_init()'s tolerance. */
+    if (err < 0 && err != -EALREADY) {
         LOG_ERR("BLUETOOTH FAILED (%d)", err);
         return err;
     }
