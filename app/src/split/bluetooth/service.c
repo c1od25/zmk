@@ -15,6 +15,7 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/uuid.h>
 
 #include <drivers/behavior.h>
@@ -27,6 +28,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/split/bluetooth/service.h>
 
 #include "peripheral.h"
+#include "service.h"
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 #include <zmk/events/hid_indicators_changed.h>
@@ -53,13 +55,18 @@ static void split_svc_sensor_state_ccc(const struct bt_gatt_attr *attr, uint16_t
 
 static uint8_t num_of_positions = ZMK_KEYMAP_LEN;
 static uint8_t position_state[POS_STATE_LEN];
+static bool position_state_active;
+K_MUTEX_DEFINE(position_state_mutex);
 
 static struct zmk_split_run_behavior_payload behavior_run_payload;
 
 static ssize_t split_svc_pos_state(struct bt_conn *conn, const struct bt_gatt_attr *attrs,
                                    void *buf, uint16_t len, uint16_t offset) {
-    return bt_gatt_attr_read(conn, attrs, buf, len, offset, &position_state,
-                             sizeof(position_state));
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    ssize_t ret = bt_gatt_attr_read(conn, attrs, buf, len, offset, &position_state,
+                                  sizeof(position_state));
+    k_mutex_unlock(&position_state_mutex);
+    return ret;
 }
 
 static ssize_t split_svc_run_behavior(struct bt_conn *conn, const struct bt_gatt_attr *attrs,
@@ -214,11 +221,46 @@ struct k_work_q service_work_q;
 K_MSGQ_DEFINE(position_state_msgq, sizeof(char[POS_STATE_LEN]),
               CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE, 4);
 
+void zmk_split_bt_service_set_enabled(bool enabled) {
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    if (position_state_active != enabled) {
+        position_state_active = enabled;
+        memset(position_state, 0, sizeof(position_state));
+        k_msgq_purge(&position_state_msgq);
+    }
+    k_mutex_unlock(&position_state_mutex);
+}
+
+static void capture_peripheral_conn(struct bt_conn *conn, void *data) {
+    struct bt_conn **selected = data;
+    struct bt_conn_info info;
+
+    if (!*selected && bt_conn_get_info(conn, &info) == 0 &&
+        info.state == BT_CONN_STATE_CONNECTED && info.role == BT_CONN_ROLE_PERIPHERAL) {
+        *selected = bt_conn_ref(conn);
+    }
+}
+
 void send_position_state_callback(struct k_work *work) {
     uint8_t state[POS_STATE_LEN];
 
-    while (k_msgq_get(&position_state_msgq, &state, K_NO_WAIT) == 0) {
-        int err = bt_gatt_notify(NULL, &split_svc.attrs[1], &state, sizeof(state));
+    while (true) {
+        struct bt_conn *conn = NULL;
+        k_mutex_lock(&position_state_mutex, K_FOREVER);
+        if (!position_state_active || k_msgq_get(&position_state_msgq, &state, K_NO_WAIT) != 0) {
+            k_mutex_unlock(&position_state_mutex);
+            break;
+        }
+        bt_conn_foreach(BT_CONN_TYPE_LE, capture_peripheral_conn, &conn);
+        k_mutex_unlock(&position_state_mutex);
+        if (!conn) {
+            continue;
+        }
+
+        /* Notify may block: never hold the state mutex here. A dequeued snapshot
+         * may reach the old connection until disconnect, but never a new one. */
+        int err = bt_gatt_notify(conn, &split_svc.attrs[1], &state, sizeof(state));
+        bt_conn_unref(conn);
         if (err) {
             LOG_DBG("Error notifying %d", err);
         }
@@ -227,20 +269,18 @@ void send_position_state_callback(struct k_work *work) {
 
 K_WORK_DEFINE(service_position_notify_work, send_position_state_callback);
 
-int send_position_state() {
-    int err = k_msgq_put(&position_state_msgq, position_state, K_MSEC(100));
+/* Caller holds position_state_mutex; the consumer cannot run while queueing. */
+static int send_position_state(void) {
+    int err = k_msgq_put(&position_state_msgq, position_state, K_NO_WAIT);
+    if (err == -ENOMSG) {
+        LOG_WRN("Position state message queue full, popping first message and queueing again");
+        uint8_t discarded_state[POS_STATE_LEN];
+        k_msgq_get(&position_state_msgq, &discarded_state, K_NO_WAIT);
+        err = k_msgq_put(&position_state_msgq, position_state, K_NO_WAIT);
+    }
     if (err) {
-        switch (err) {
-        case -EAGAIN: {
-            LOG_WRN("Position state message queue full, popping first message and queueing again");
-            uint8_t discarded_state[POS_STATE_LEN];
-            k_msgq_get(&position_state_msgq, &discarded_state, K_NO_WAIT);
-            return send_position_state();
-        }
-        default:
-            LOG_WRN("Failed to queue position state to send (%d)", err);
-            return err;
-        }
+        LOG_WRN("Failed to queue position state to send (%d)", err);
+        return err;
     }
 
     k_work_submit_to_queue(&service_work_q, &service_position_notify_work);
@@ -349,11 +389,17 @@ int zmk_split_transport_peripheral_bt_report_event(
     const struct zmk_split_transport_peripheral_event *ev) {
     switch (ev->type) {
     case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT:
+        k_mutex_lock(&position_state_mutex, K_FOREVER);
+        if (!position_state_active) {
+            k_mutex_unlock(&position_state_mutex);
+            return -ENODEV;
+        }
         if (ev->data.key_position_event.pressed) {
             zmk_split_bt_position_pressed(ev->data.key_position_event.position);
         } else {
             zmk_split_bt_position_released(ev->data.key_position_event.position);
         }
+        k_mutex_unlock(&position_state_mutex);
         break;
 #if ZMK_KEYMAP_HAS_SENSORS
     case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT:

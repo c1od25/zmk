@@ -80,6 +80,10 @@ static bool low_duty_advertising = false;
 static bool enabled = false;
 
 static void advertising_cb(struct k_work *work) {
+    if (!enabled || !lab_mode_ble_transport_available()) {
+        return;
+    }
+
     const int err = start_advertising(low_duty_advertising);
     if (err < 0) {
         LOG_ERR("Failed to start advertising (%d)", err);
@@ -176,6 +180,11 @@ static void find_first_conn(struct bt_conn *conn, void *data) {
 static int split_peripheral_bt_set_enabled(bool en) {
     int err;
 
+    if (enabled == en) {
+        return 0;
+    }
+
+    zmk_split_bt_service_set_enabled(en);
     enabled = en;
     if (en) {
         k_work_submit(&advertising_work);

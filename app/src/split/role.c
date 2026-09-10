@@ -4,6 +4,7 @@
  */
 
 #include <zmk/split/role.h>
+#include <zmk/endpoints.h>
 
 #include <errno.h>
 
@@ -20,6 +21,11 @@ int zmk_split_role_set_central(bool central) {
     /* Refresh callbacks can synchronously re-enter role selection. */
     if (!atomic_cas(&role_change_in_progress, 0, 1)) {
         return -EALREADY;
+    }
+
+    if (!central) {
+        /* The old endpoint can only send releases while we are still central. */
+        zmk_endpoint_clear_reports();
     }
 
     atomic_set(&central_role, central);
