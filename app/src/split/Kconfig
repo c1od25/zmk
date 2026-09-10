@@ -38,6 +38,24 @@ config ZMK_SPLIT_PERIPHERAL_HID_INDICATORS
     help
       Enable propagating the HID (LED) Indicator state to the split peripheral(s).
 
+config ZMK_SPLIT_CENTRAL_MAX_PERIPHERALS
+    int "Minimum peripheral slots reserved by the central"
+    default 0
+    help
+      Lower bound for the central's peripheral/source slot array, independent
+      of the BLE and wired transports. A custom transport (e.g. an external
+      2.4 GHz link) sets this to its source count so the central can cache
+      per-source state such as peripheral battery levels.
+
+config ZMK_SPLIT_CENTRAL_BATTERY_CACHE
+    bool
+    default y if ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING
+    default y if ZMK_SPLIT_CENTRAL_MAX_PERIPHERALS > 0
+    help
+      Internal: cache per-peripheral battery levels on the central. Enabled
+      whenever a transport can deliver battery events (BLE fetching, or a
+      custom transport that reserved central peripheral slots).
+
 endif # ZMK_SPLIT
 
 rsource "bluetooth/Kconfig"
