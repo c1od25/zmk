@@ -33,7 +33,7 @@ static uint8_t peripheral_battery_levels[ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT] = {
 int zmk_split_transport_central_peripheral_event_handler(
     const struct zmk_split_transport_central *transport, uint8_t source,
     struct zmk_split_transport_peripheral_event ev) {
-    if (transport != active_transport) {
+    if (!transport || transport != active_transport || source >= ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT) {
         // Ignoring events from non-active transport
         LOG_WRN("Ignoring peripheral event from non-active transport");
         return -EINVAL;
@@ -81,6 +81,14 @@ int zmk_split_transport_central_peripheral_event_handler(
 
 int zmk_split_central_invoke_behavior(uint8_t source, struct zmk_behavior_binding *binding,
                                       struct zmk_behavior_binding_event event, bool state) {
+    if (source >= ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT) {
+        return -EINVAL;
+    }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (!zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
     if (!active_transport || !active_transport->api || !active_transport->api->send_command) {
         return -ENODEV;
     }
@@ -114,6 +122,11 @@ int zmk_split_central_invoke_behavior(uint8_t source, struct zmk_behavior_bindin
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 
 int zmk_split_central_update_hid_indicator(zmk_hid_indicators_t indicators) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (!zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
     if (!active_transport || !active_transport->api ||
         !active_transport->api->get_available_source_ids || !active_transport->api->send_command) {
         return -ENODEV;
@@ -139,7 +152,8 @@ int zmk_split_central_update_hid_indicator(zmk_hid_indicators_t indicators) {
                 },
         };
 
-    for (size_t i = 0; i < ret; i++) {
+    const int count = ret;
+    for (size_t i = 0; i < count; i++) {
         ret = active_transport->api->send_command(source_ids[i], command);
         if (ret < 0) {
             return ret;

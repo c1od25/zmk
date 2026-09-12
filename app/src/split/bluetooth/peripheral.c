@@ -78,6 +78,8 @@ static int start_advertising(bool low_duty) {
 
 static bool low_duty_advertising = false;
 static bool enabled = false;
+static struct bt_conn *owned_split_conn;
+static K_MUTEX_DEFINE(split_conn_mutex);
 
 static void advertising_cb(struct k_work *work) {
     if (!enabled || !lab_mode_ble_transport_available()) {
@@ -93,15 +95,32 @@ static void advertising_cb(struct k_work *work) {
 K_WORK_DEFINE(advertising_work, advertising_cb);
 
 static void connected(struct bt_conn *conn, uint8_t err) {
-    is_connected = (err == 0);
-
-    raise_zmk_split_peripheral_status_changed(
-        (struct zmk_split_peripheral_status_changed){.connected = is_connected});
-
+    /* Only the dedicated split image can identify an incoming link before CCC.
+     * Incoming links on the HID image may be hosts and must not be claimed. */
+    if (IS_ENABLED(CONFIG_ZMK_BLE_HID)) {
+        return;
+    }
+    k_mutex_lock(&split_conn_mutex, K_FOREVER);
     if (err == BT_HCI_ERR_ADV_TIMEOUT && enabled) {
         low_duty_advertising = true;
         k_work_submit(&advertising_work);
     }
+    struct bt_conn_info info;
+    if (err || bt_conn_get_info(conn, &info) < 0 || info.role != BT_CONN_ROLE_PERIPHERAL) {
+        k_mutex_unlock(&split_conn_mutex);
+        return;
+    }
+    if (!owned_split_conn) {
+        owned_split_conn = bt_conn_ref(conn);
+    }
+    bool reject = owned_split_conn != conn || !enabled || !lab_mode_ble_transport_available();
+    is_connected = !reject;
+    k_mutex_unlock(&split_conn_mutex);
+    if (reject) {
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+    }
+    raise_zmk_split_peripheral_status_changed(
+        (struct zmk_split_peripheral_status_changed){.connected = !reject});
 }
 
 static void recycled(void) {
@@ -112,13 +131,20 @@ static void recycled(void) {
 }
 
 static void disconnected(struct bt_conn *conn, uint8_t reason) {
+    k_mutex_lock(&split_conn_mutex, K_FOREVER);
+    if (conn != owned_split_conn) {
+        k_mutex_unlock(&split_conn_mutex);
+        return;
+    }
+    owned_split_conn = NULL;
+    bt_conn_unref(conn);
+    is_connected = false;
+    k_mutex_unlock(&split_conn_mutex);
     char addr[BT_ADDR_LE_STR_LEN];
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
     LOG_DBG("Disconnected from %s (reason 0x%02x)", addr, reason);
-
-    is_connected = false;
 
     raise_zmk_split_peripheral_status_changed(
         (struct zmk_split_peripheral_status_changed){.connected = is_connected});
@@ -173,27 +199,36 @@ split_peripheral_bt_set_status_callback(zmk_split_transport_peripheral_status_ch
 
 static void find_first_conn(struct bt_conn *conn, void *data) {
     struct bt_conn **cp = (struct bt_conn **)data;
-
-    *cp = conn;
+    struct bt_conn_info info;
+    if (!*cp && bt_conn_get_info(conn, &info) == 0 &&
+        info.state == BT_CONN_STATE_CONNECTED && info.role == BT_CONN_ROLE_PERIPHERAL &&
+        !IS_ENABLED(CONFIG_ZMK_BLE_HID) && conn == owned_split_conn) {
+        *cp = bt_conn_ref(conn);
+    }
 }
 
 static int split_peripheral_bt_set_enabled(bool en) {
     int err;
 
+    k_mutex_lock(&split_conn_mutex, K_FOREVER);
     if (enabled == en) {
+        k_mutex_unlock(&split_conn_mutex);
         return 0;
     }
 
     zmk_split_bt_service_set_enabled(en);
     enabled = en;
     if (en) {
+        k_mutex_unlock(&split_conn_mutex);
         k_work_submit(&advertising_work);
         return 0;
     } else {
         struct bt_conn *conn = NULL;
         bt_conn_foreach(BT_CONN_TYPE_LE, find_first_conn, &conn);
+        k_mutex_unlock(&split_conn_mutex);
         if (conn) {
             err = bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+            bt_conn_unref(conn);
             if (err < 0) {
                 LOG_WRN("Failed to disconnect connection to central (%d)", err);
             }

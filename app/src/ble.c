@@ -32,7 +32,12 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/ble.h>
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+#include <zmk/hog.h>
+#endif
 #include <zmk/keys.h>
+#include <zmk/split/role.h>
+#include <zephyr/sys/atomic.h>
 #include <zmk/split/bluetooth/uuid.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/ble_active_profile_changed.h>
@@ -61,6 +66,17 @@ enum advertising_type {
 
 static struct zmk_ble_profile profiles[ZMK_BLE_PROFILE_COUNT];
 static uint8_t active_profile;
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+static ATOMIC_DEFINE(host_connections, CONFIG_BT_MAX_CONN);
+#endif
+
+__weak bool lab_mode_host_hid_available(void) { return true; }
+
+static void invalidate_host_session(void) {
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+    zmk_hog_invalidate_session();
+#endif
+}
 
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
@@ -112,7 +128,13 @@ void set_profile_address(uint8_t index, const bt_addr_le_t *addr) {
 
     bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
 
+    if (index == active_profile) {
+        invalidate_host_session();
+    }
     memcpy(&profiles[index].peer, addr, sizeof(bt_addr_le_t));
+    if (index == active_profile) {
+        invalidate_host_session();
+    }
     sprintf(setting_name, "ble/profiles/%d", index);
     LOG_DBG("Setting profile addr for %s to %s", setting_name, addr_str);
 #if IS_ENABLED(CONFIG_SETTINGS)
@@ -147,11 +169,11 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
 
 #define CHECKED_ADV_STOP()                                                                         \
     err = bt_le_adv_stop();                                                                        \
-    advertising_status = ZMK_ADV_NONE;                                                             \
     if (err) {                                                                                     \
         LOG_ERR("Failed to stop advertising (err %d)", err);                                       \
         return err;                                                                                \
-    }
+    }                                                                                              \
+    advertising_status = ZMK_ADV_NONE;
 
 #define CHECKED_DIR_ADV()                                                                          \
     addr = zmk_ble_active_profile_addr();                                                          \
@@ -184,7 +206,9 @@ int update_advertising(void) {
     struct bt_conn *conn;
     enum advertising_type desired_adv = ZMK_ADV_NONE;
 
-    if (zmk_ble_active_profile_is_open()) {
+    if (!lab_mode_host_hid_available()) {
+        desired_adv = ZMK_ADV_NONE;
+    } else if (zmk_ble_active_profile_is_open()) {
         desired_adv = ZMK_ADV_CONN;
     } else if (!zmk_ble_active_profile_is_connected()) {
         desired_adv = ZMK_ADV_CONN;
@@ -220,6 +244,11 @@ int update_advertising(void) {
         break;
     }
 
+    /* A mode change may have raced bt_le_adv_start(). */
+    if (!lab_mode_host_hid_available() && advertising_status != ZMK_ADV_NONE) {
+        CHECKED_ADV_STOP();
+    }
+
     return 0;
 #else
     /* Split-only peripheral (ZMK_BLE_HID=n, e.g. the right half): the host HID
@@ -233,9 +262,87 @@ int update_advertising(void) {
 #endif
 };
 
-static void update_advertising_callback(struct k_work *work) { update_advertising(); }
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+static atomic_t host_retry_reset;
+static void retry_closed_host_callback(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(host_retry_work, retry_closed_host_callback);
+
+static void restart_host_reconcile(void) {
+    atomic_set(&host_retry_reset, 1);
+    k_work_reschedule(&host_retry_work, K_NO_WAIT);
+}
+
+static void disconnect_closed_host(struct bt_conn *conn, void *data) {
+    struct bt_conn_info info;
+    /* Track unbonded host admissions too; address lookup alone misses pairing.
+     * Never disconnect local central links or unidentified split peripherals. */
+    if (!lab_mode_host_hid_available() && !bt_conn_get_info(conn, &info) &&
+        info.role == BT_CONN_ROLE_PERIPHERAL && info.state == BT_CONN_STATE_CONNECTED &&
+        (atomic_test_bit(host_connections, bt_conn_index(conn)) ||
+         zmk_ble_profile_index(bt_conn_get_dst(conn)) >= 0)) {
+        int err = bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+        if (err && err != -ENOTCONN) {
+            LOG_WRN("Host disconnect failed (%d)", err);
+        }
+        /* A successful request normally changes the state to DISCONNECTING.
+         * Do not claim completion if the stack still reports CONNECTED. */
+        if (data && !bt_conn_get_info(conn, &info) &&
+            info.state == BT_CONN_STATE_CONNECTED) {
+            *(bool *)data = true;
+        }
+    }
+}
+
+static void retry_closed_host_callback(struct k_work *work) {
+    /* Only this system-workqueue callback owns the budget. Ordinary callbacks
+     * may schedule it but cannot renew it: initial attempt + three retries. */
+    static uint8_t attempts_left;
+    if (atomic_set(&host_retry_reset, 0)) {
+        attempts_left = 4;
+    }
+    if (lab_mode_host_hid_available()) {
+        attempts_left = 0;
+        return;
+    }
+    if (!attempts_left) {
+        return;
+    }
+    attempts_left--;
+    update_advertising();
+    bool pending = advertising_status != ZMK_ADV_NONE;
+    bt_conn_foreach(BT_CONN_TYPE_LE, disconnect_closed_host, &pending);
+    if (pending && !lab_mode_host_hid_available()) {
+        if (attempts_left) {
+            /* schedule preserves an immediate request from a racing late host. */
+            k_work_schedule(&host_retry_work, K_MSEC(100));
+        } else {
+            LOG_WRN("Host BLE close retries exhausted; host gate remains closed");
+        }
+    }
+}
+#endif
+
+static void update_advertising_callback(struct k_work *work) {
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+    if (!lab_mode_host_hid_available()) {
+        k_work_schedule(&host_retry_work, K_MSEC(100));
+        return;
+    }
+    k_work_cancel_delayable(&host_retry_work);
+#endif
+    update_advertising();
+}
 
 K_WORK_DEFINE(update_advertising_work, update_advertising_callback);
+
+void zmk_ble_reconcile_host_mode(void) {
+    invalidate_host_session();
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+    restart_host_reconcile();
+#endif
+    k_work_submit(&update_advertising_work);
+    k_work_submit(&raise_profile_changed_event_work);
+}
 
 static void clear_profile_bond(uint8_t profile) {
     if (bt_addr_le_cmp(&profiles[profile].peer, BT_ADDR_LE_ANY)) {
@@ -308,7 +415,9 @@ int zmk_ble_prof_select(uint8_t index) {
         return 0;
     }
 
+    invalidate_host_session();
     active_profile = index;
+    invalidate_host_session();
     ble_save_profile();
 
     update_advertising();
@@ -343,6 +452,9 @@ int zmk_ble_prof_disconnect(uint8_t index) {
         return -ENODEV;
     }
 
+    if (index == active_profile) {
+        invalidate_host_session();
+    }
     result = bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
     LOG_DBG("Disconnected from profile %d: %d", index, result);
 
@@ -353,6 +465,9 @@ int zmk_ble_prof_disconnect(uint8_t index) {
 bt_addr_le_t *zmk_ble_active_profile_addr(void) { return &profiles[active_profile].peer; }
 
 struct bt_conn *zmk_ble_active_profile_conn(void) {
+    if (!lab_mode_host_hid_available()) {
+        return NULL;
+    }
     struct bt_conn *conn;
     bt_addr_le_t *addr = zmk_ble_active_profile_addr();
 
@@ -364,6 +479,12 @@ struct bt_conn *zmk_ble_active_profile_conn(void) {
         return NULL;
     }
 
+    struct bt_conn_info info;
+    if (bt_conn_get_info(conn, &info) || info.role != BT_CONN_ROLE_PERIPHERAL ||
+        info.state != BT_CONN_STATE_CONNECTED) {
+        bt_conn_unref(conn);
+        return NULL;
+    }
     return conn;
 }
 
@@ -526,17 +647,33 @@ static void connected(struct bt_conn *conn, uint8_t err) {
     }
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+    if (!err && (IS_ENABLED(CONFIG_LAB_RF24_TRIMODE_LEFT) || zmk_split_role_is_central() ||
+                 advertising_status != ZMK_ADV_NONE ||
+                 zmk_ble_profile_index(bt_conn_get_dst(conn)) >= 0)) {
+        atomic_set_bit(host_connections, bt_conn_index(conn));
+        if (!lab_mode_host_hid_available()) {
+            restart_host_reconcile();
+        }
+    }
+#endif
     advertising_status = ZMK_ADV_NONE;
 
     if (err) {
         LOG_WRN("Failed to connect to %s (%u)", addr, err);
-        update_advertising();
+        k_work_submit(&update_advertising_work);
         return;
     }
 
     LOG_DBG("Connected %s", addr);
 
-    update_advertising();
+    if (is_conn_active_profile(conn)) {
+        invalidate_host_session();
+    }
+    k_work_submit(&update_advertising_work);
+    if (!lab_mode_host_hid_available()) {
+        return;
+    }
 
     if (is_conn_active_profile(conn)) {
         LOG_DBG("Active profile connected");
@@ -561,6 +698,12 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 
     // We need to do this in a work callback, otherwise the advertising update will still see the
     // connection for a profile as active, and not start advertising yet.
+    if (is_conn_active_profile(conn)) {
+        invalidate_host_session();
+    }
+#if IS_ENABLED(CONFIG_ZMK_BLE_HID)
+    atomic_clear_bit(host_connections, bt_conn_index(conn));
+#endif
     k_work_submit(&update_advertising_work);
 
     if (is_conn_active_profile(conn)) {
@@ -571,6 +714,12 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 
 static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err) {
     char addr[BT_ADDR_LE_STR_LEN];
+
+    struct bt_conn_info info;
+    if ((err || level < BT_SECURITY_L2) && !bt_conn_get_info(conn, &info) &&
+        info.role == BT_CONN_ROLE_PERIPHERAL && is_conn_active_profile(conn)) {
+        invalidate_host_session();
+    }
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
@@ -639,9 +788,10 @@ static void auth_cancel(struct bt_conn *conn) {
 }
 
 static bool pairing_allowed_for_current_profile(struct bt_conn *conn) {
-    return zmk_ble_active_profile_is_open() ||
-           (IS_ENABLED(CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE) &&
-            bt_addr_le_cmp(zmk_ble_active_profile_addr(), bt_conn_get_dst(conn)) == 0);
+    return (!IS_ENABLED(CONFIG_ZMK_BLE_HID) || lab_mode_host_hid_available()) &&
+           (zmk_ble_active_profile_is_open() ||
+            (IS_ENABLED(CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE) &&
+             bt_addr_le_cmp(zmk_ble_active_profile_addr(), bt_conn_get_dst(conn)) == 0));
 }
 
 static enum bt_security_err auth_pairing_accept(struct bt_conn *conn,
@@ -678,7 +828,7 @@ static void auth_pairing_complete(struct bt_conn *conn, bool bonded) {
     }
 
     set_profile_address(active_profile, dst);
-    update_advertising();
+    k_work_submit(&update_advertising_work);
 };
 
 static struct bt_conn_auth_cb zmk_ble_auth_cb_display = {

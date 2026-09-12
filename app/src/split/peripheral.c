@@ -33,6 +33,17 @@ const struct zmk_split_transport_peripheral *peripheral_active_transport;
 int zmk_split_transport_peripheral_command_handler(
     const struct zmk_split_transport_peripheral *transport,
     struct zmk_split_transport_central_command cmd) {
+    if (!transport || transport != peripheral_active_transport) {
+        return -ENODEV;
+    }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
+    if (transport->api->get_status && !transport->api->get_status().enabled) {
+        return -ENODEV;
+    }
     LOG_DBG("");
 
     switch (cmd.type) {

@@ -6,6 +6,9 @@
 
 #include <zephyr/init.h>
 #include <zephyr/settings/settings.h>
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+#include <zephyr/bluetooth/conn.h>
+#endif
 
 #include <stdio.h>
 
@@ -422,7 +425,7 @@ static bool is_usb_ready(void) {
 
 static bool is_ble_ready(void) {
 #if IS_ENABLED(CONFIG_ZMK_BLE)
-    return zmk_ble_active_profile_is_connected();
+    return lab_mode_host_hid_available() && zmk_ble_active_profile_is_connected();
 #else
     return false;
 #endif
@@ -482,6 +485,25 @@ void zmk_endpoint_clear_reports(void) {
     zmk_hid_mouse_clear();
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
 
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+    if (current_instance.transport == ZMK_TRANSPORT_BLE &&
+        k_current_get() == k_work_queue_thread_get(&k_sys_work_q)) {
+        /* Mode teardown runs here before the gate closes. Bypass the report
+         * queue that reconciliation will purge, retaining the old connection. */
+        if (current_instance.ble.profile_index == zmk_ble_active_profile_index()) {
+            struct bt_conn *conn = zmk_ble_active_profile_conn();
+            if (conn) {
+                int err = zmk_hog_send_exit_release(conn);
+                bt_conn_unref(conn);
+                if (err) {
+                    LOG_WRN("BLE exit release not admitted (%d)", err);
+                }
+            }
+        }
+        return;
+    }
+#endif
+    /* Other contexts retain asynchronous, best-effort clear semantics. */
     zmk_endpoint_send_report(HID_USAGE_KEY);
     zmk_endpoint_send_report(HID_USAGE_CONSUMER);
 }
@@ -491,7 +513,19 @@ static void update_current_endpoint(void) {
 
     if (!zmk_endpoint_instance_eq(new_instance, current_instance)) {
         // Cancel all current keypresses so keys don't stay held on the old endpoint.
-        zmk_endpoint_clear_reports();
+        /* A profile event arrives after active_profile changed. Do not send the
+         * old endpoint's all-up to the newly selected host. */
+        if (current_instance.transport != ZMK_TRANSPORT_BLE ||
+            zmk_endpoint_instance_eq(current_instance,
+                                     get_instance_from_transport(ZMK_TRANSPORT_BLE))) {
+            zmk_endpoint_clear_reports();
+        } else {
+            zmk_hid_keyboard_clear();
+            zmk_hid_consumer_clear();
+#if IS_ENABLED(CONFIG_ZMK_POINTING)
+            zmk_hid_mouse_clear();
+#endif
+        }
 
         current_instance = new_instance;
 

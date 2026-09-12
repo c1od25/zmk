@@ -23,6 +23,12 @@
 #endif
 
 void zmk_ble_clear_bonds(void);
+/* Override with a nonblocking mode snapshot; the default preserves normal ZMK. */
+bool lab_mode_host_hid_available(void);
+/* Attempt old-endpoint all-up before closing the hook (system workqueue
+ * zmk_endpoint_clear_reports uses zmk_hog_send_exit_release), then call after mode changes.
+ * Invalidates queued HOG immediately; radio reconciliation is asynchronous. */
+void zmk_ble_reconcile_host_mode(void);
 int update_advertising(void);
 
 int zmk_ble_prof_next(void);
