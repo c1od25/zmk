@@ -8,6 +8,11 @@
 
 #include <stdint.h>
 
+#if IS_ENABLED(CONFIG_ZMK_USB_HID_ASYNC_QUEUE)
+#include <zephyr/usb/usb_device.h>
+void zmk_usb_hid_status_changed(enum usb_dc_status_code status);
+#endif
+
 int zmk_usb_hid_send_keyboard_report(void);
 int zmk_usb_hid_send_consumer_report(void);
 #if IS_ENABLED(CONFIG_ZMK_POINTING)

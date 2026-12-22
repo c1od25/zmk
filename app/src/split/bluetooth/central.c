@@ -24,6 +24,8 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/behavior.h>
 #include <zmk/sensors.h>
 #include <zmk/split/transport/central.h>
+#include <zmk/split/bluetooth/extension.h>
+#include <zmk/split/role.h>
 #include <zmk/split/bluetooth/uuid.h>
 #include <zmk/split/bluetooth/service.h>
 #include <zmk/event_manager.h>
@@ -36,21 +38,30 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 static int start_scanning(void);
 
+/* Lab RF24 module overrides this to gate the BLE split transport by the active
+ * mode. Weak default keeps upstream split behaviour for builds without it. */
+__weak bool zmk_split_bt_transport_available(void) { return true; }
+
 #define POSITION_STATE_DATA_LEN 16
 
 enum peripheral_slot_state {
     PERIPHERAL_SLOT_STATE_OPEN,
     PERIPHERAL_SLOT_STATE_CONNECTING,
     PERIPHERAL_SLOT_STATE_CONNECTED,
+    PERIPHERAL_SLOT_STATE_DISCONNECTING,
+    PERIPHERAL_SLOT_STATE_DISCONNECTED,
 };
 
 struct peripheral_slot {
     enum peripheral_slot_state state;
     struct bt_conn *conn;
+    uint32_t generation;
     struct bt_gatt_discover_params discover_params;
     struct bt_gatt_subscribe_params subscribe_params;
     struct bt_gatt_subscribe_params sensor_subscribe_params;
     struct bt_gatt_discover_params sub_discover_params;
+    bool security_pending;
+    bool extension_notified;
     uint16_t run_behavior_handle;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
     struct bt_gatt_subscribe_params batt_lvl_subscribe_params;
@@ -131,8 +142,25 @@ void release_peripheral_input_subs(struct bt_conn *conn) {
 
 static zmk_split_transport_central_status_changed_cb_t transport_status_cb;
 static bool is_enabled;
+static bool transport_enabled;
 
 static struct peripheral_slot peripherals[ZMK_SPLIT_BLE_PERIPHERAL_COUNT];
+static uint8_t delivered_positions[ZMK_SPLIT_BLE_PERIPHERAL_COUNT][POSITION_STATE_DATA_LEN];
+static K_MUTEX_DEFINE(peripheral_event_mutex);
+static void clear_peripheral_events(int index);
+extern const struct zmk_split_transport_central *active_transport;
+extern struct zmk_split_transport_central bt_central;
+
+static bool central_accepts_work(void) {
+    return is_enabled && active_transport == &bt_central && zmk_split_bt_transport_available() &&
+           (!IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE) || zmk_split_role_is_central());
+}
+
+static bool central_accepts_link(void) {
+    return central_accepts_work() || (is_enabled && zmk_split_bt_extension_keep_central_link());
+}
+
+
 
 static bool is_scanning = false;
 
@@ -140,6 +168,9 @@ static const struct bt_uuid_128 split_service_uuid = BT_UUID_INIT_128(ZMK_SPLIT_
 
 struct peripheral_event_wrapper {
     uint8_t source;
+    uint32_t generation;
+    void (*extension_callback)(uint8_t);
+    uint8_t extension_value;
     struct zmk_split_transport_peripheral_event event;
 };
 
@@ -151,6 +182,9 @@ void peripheral_event_work_callback(struct k_work *work);
 K_WORK_DEFINE(peripheral_event_work, peripheral_event_work_callback);
 
 int peripheral_slot_index_for_conn(struct bt_conn *conn) {
+    if (!conn) {
+        return -EINVAL;
+    }
     for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
         if (peripherals[i].conn == conn) {
             return i;
@@ -176,62 +210,58 @@ int release_peripheral_slot(int index) {
 
     struct peripheral_slot *slot = &peripherals[index];
 
+    k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
     if (slot->state == PERIPHERAL_SLOT_STATE_OPEN) {
+        k_mutex_unlock(&peripheral_event_mutex);
         return -EINVAL;
     }
 
     LOG_DBG("Releasing peripheral slot at %d", index);
 
+    clear_peripheral_events(index);
     if (slot->conn != NULL) {
         bt_conn_unref(slot->conn);
         slot->conn = NULL;
     }
-    slot->state = PERIPHERAL_SLOT_STATE_OPEN;
-
-    // Raise events releasing any active positions from this peripheral
-    for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
-        for (int j = 0; j < 8; j++) {
-            if (slot->position_state[i] & BIT(j)) {
-                uint32_t position = (i * 8) + j;
-                struct peripheral_event_wrapper ev = {
-                    .source = index,
-                    .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
-                              .data = {.key_position_event = {
-                                           .position = position,
-                                           .pressed = false,
-                                       }}}};
-
-                k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-                k_work_submit(&peripheral_event_work);
-            }
-        }
-    }
-
     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
         slot->position_state[i] = 0U;
         slot->changed_positions[i] = 0U;
     }
 
     // Clean up previously discovered handles;
-    slot->subscribe_params.value_handle = 0;
+    /* Pinned Zephyr tears down ATT and volatile subscriptions before disconnected(). */
+    memset(&slot->discover_params, 0, sizeof(slot->discover_params));
+    memset(&slot->sub_discover_params, 0, sizeof(slot->sub_discover_params));
+    memset(&slot->subscribe_params, 0, sizeof(slot->subscribe_params));
+    memset(&slot->sensor_subscribe_params, 0, sizeof(slot->sensor_subscribe_params));
+    slot->security_pending = false;
+    slot->extension_notified = false;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    memset(&slot->batt_lvl_subscribe_params, 0, sizeof(slot->batt_lvl_subscribe_params));
+    memset(&slot->batt_lvl_read_params, 0, sizeof(slot->batt_lvl_read_params));
+#endif
     slot->run_behavior_handle = 0;
     slot->selected_physical_layout_handle = 0;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     slot->update_hid_indicators = 0;
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 
+    slot->state = PERIPHERAL_SLOT_STATE_OPEN;
+    k_mutex_unlock(&peripheral_event_mutex);
     return 0;
 }
 
 int reserve_peripheral_slot(const bt_addr_le_t *addr) {
     int i = zmk_ble_put_peripheral_addr(addr);
-    if (i >= 0) {
+    if (i >= 0 && i < ARRAY_SIZE(peripherals)) {
+        k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
         if (peripherals[i].state == PERIPHERAL_SLOT_STATE_OPEN) {
-            // Be sure the slot is fully reinitialized.
-            release_peripheral_slot(i);
+            peripherals[i].generation++;
             peripherals[i].state = PERIPHERAL_SLOT_STATE_CONNECTING;
+            k_mutex_unlock(&peripheral_event_mutex);
             return i;
         }
+        k_mutex_unlock(&peripheral_event_mutex);
     }
 
     return -ENOMEM;
@@ -252,7 +282,13 @@ int confirm_peripheral_slot_conn(struct bt_conn *conn) {
         return idx;
     }
 
+    k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+    if (peripherals[idx].state != PERIPHERAL_SLOT_STATE_CONNECTING) {
+        k_mutex_unlock(&peripheral_event_mutex);
+        return -EINVAL;
+    }
     peripherals[idx].state = PERIPHERAL_SLOT_STATE_CONNECTED;
+    k_mutex_unlock(&peripheral_event_mutex);
     return 0;
 }
 
@@ -274,6 +310,13 @@ static uint8_t split_central_sensor_notify_func(struct bt_conn *conn,
     }
 
     LOG_DBG("[SENSOR NOTIFICATION] data %p length %u", data, length);
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    if (!central_accepts_work() && central_accepts_link()) {
+        return BT_GATT_ITER_CONTINUE;
+    }
+    if (!central_accepts_work() || !slot || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+        return BT_GATT_ITER_STOP;
+    }
 
     if (length < offsetof(struct sensor_event, channel_data)) {
         LOG_WRN("Ignoring sensor notify with insufficient data length (%d)", length);
@@ -288,6 +331,7 @@ static uint8_t split_central_sensor_notify_func(struct bt_conn *conn,
 
     struct peripheral_event_wrapper event_wrapper = {
         .source = peripheral_slot_index_for_conn(conn),
+        .generation = slot->generation,
         .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT,
                   .data = {.sensor_event = {
                                .channel_data = sensor_event.channel_data[0],
@@ -313,6 +357,13 @@ static uint8_t peripheral_input_event_notify_cb(struct bt_conn *conn,
     }
 
     LOG_DBG("[INPUT EVENT] data %p length %u", data, length);
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    if (!central_accepts_work() && central_accepts_link()) {
+        return BT_GATT_ITER_CONTINUE;
+    }
+    if (!central_accepts_work() || !slot || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+        return BT_GATT_ITER_STOP;
+    }
 
     if (length != sizeof(struct zmk_split_input_event_payload)) {
         LOG_WRN("Ignoring input event notify with incorrect data length (%d)", length);
@@ -326,6 +377,7 @@ static uint8_t peripheral_input_event_notify_cb(struct bt_conn *conn,
         if (&peripheral_input_slots[i].sub == params) {
             struct peripheral_event_wrapper event_wrapper = {
                 .source = peripheral_slot_index_for_conn(conn),
+                .generation = slot->generation,
                 .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT,
                           .data = {.input_event = {
                                        .reg = peripheral_input_slots[i].reg,
@@ -346,6 +398,34 @@ static uint8_t peripheral_input_event_notify_cb(struct bt_conn *conn,
 
 #endif
 
+bool zmk_split_bt_central_link_is_valid(struct bt_conn *conn, uint32_t generation) {
+    k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    bool valid = central_accepts_link() && slot &&
+                 slot->state == PERIPHERAL_SLOT_STATE_CONNECTED && slot->generation == generation;
+    k_mutex_unlock(&peripheral_event_mutex);
+    return valid;
+}
+
+int zmk_split_bt_central_queue_task(struct bt_conn *conn, uint32_t generation,
+                                  void (*callback)(uint8_t), uint8_t value) {
+    if (!callback) { return -EINVAL; }
+    k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    int err = -ENOTCONN;
+    if (central_accepts_link() && slot && slot->state == PERIPHERAL_SLOT_STATE_CONNECTED &&
+        slot->generation == generation && bt_conn_get_security(conn) >= BT_SECURITY_L2) {
+        struct peripheral_event_wrapper ev = {
+            .source = peripheral_slot_index_for_conn(conn), .generation = generation,
+            .extension_callback = callback, .extension_value = value,
+        };
+        err = k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
+        if (!err) { k_work_submit(&peripheral_event_work); }
+    }
+    k_mutex_unlock(&peripheral_event_mutex);
+    return err;
+}
+
 static uint8_t split_central_notify_func(struct bt_conn *conn,
                                          struct bt_gatt_subscribe_params *params, const void *data,
                                          uint16_t length) {
@@ -363,6 +443,15 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
     }
 
     LOG_DBG("[NOTIFICATION] data %p length %u", data, length);
+    /* Keep the subscription during background control. Key input itself is
+     * still admitted only by the selected BLE transport and runtime role. */
+    if (!central_accepts_work() && central_accepts_link()) {
+        return BT_GATT_ITER_CONTINUE;
+    }
+    if (!central_accepts_work() || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED ||
+        length != POSITION_STATE_DATA_LEN) {
+        return BT_GATT_ITER_STOP;
+    }
 
     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
         slot->changed_positions[i] = ((uint8_t *)data)[i] ^ slot->position_state[i];
@@ -377,6 +466,7 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
                 bool pressed = slot->position_state[i] & BIT(j);
                 struct peripheral_event_wrapper ev = {
                     .source = peripheral_slot_index_for_conn(conn),
+                    .generation = slot->generation,
                     .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
                               .data = {.key_position_event = {
                                            .position = position,
@@ -390,6 +480,8 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
 
     return BT_GATT_ITER_CONTINUE;
 }
+
+
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
 
@@ -409,7 +501,7 @@ static uint8_t split_central_battery_level_notify_func(struct bt_conn *conn,
         return BT_GATT_ITER_STOP;
     }
 
-    if (length == 0) {
+    if (!central_accepts_work() || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED || length == 0) {
         LOG_ERR("Zero length battery notification received");
         return BT_GATT_ITER_CONTINUE;
     }
@@ -420,6 +512,7 @@ static uint8_t split_central_battery_level_notify_func(struct bt_conn *conn,
 
     struct peripheral_event_wrapper ev = {
         .source = peripheral_slot_index_for_conn(conn),
+        .generation = slot->generation,
         .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
                   .data = {.battery_event = {
                                .level = battery_level,
@@ -453,7 +546,7 @@ static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8
 
     LOG_DBG("[BATTERY LEVEL READ] data %p length %u", data, length);
 
-    if (length == 0) {
+    if (!central_accepts_work() || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED || length == 0) {
         LOG_ERR("Zero length battery notification received");
         return BT_GATT_ITER_CONTINUE;
     }
@@ -464,6 +557,7 @@ static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8
 
     struct peripheral_event_wrapper ev = {
         .source = peripheral_slot_index_for_conn(conn),
+        .generation = slot->generation,
         .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
                   .data = {.battery_event = {
                                .level = battery_level,
@@ -478,7 +572,8 @@ static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 
 static int split_central_subscribe(struct bt_conn *conn, struct bt_gatt_subscribe_params *params) {
-    atomic_set(params->flags, BT_GATT_SUBSCRIBE_FLAG_NO_RESUB);
+    atomic_set_bit(params->flags, BT_GATT_SUBSCRIBE_FLAG_NO_RESUB);
+    atomic_set_bit(params->flags, BT_GATT_SUBSCRIBE_FLAG_VOLATILE);
     int err = bt_gatt_subscribe(conn, params);
     switch (err) {
     case -EALREADY:
@@ -495,8 +590,18 @@ static int split_central_subscribe(struct bt_conn *conn, struct bt_gatt_subscrib
     return err;
 }
 
-static int update_peripheral_selected_layout(struct peripheral_slot *slot, uint8_t layout_idx) {
-    if (slot->state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+struct peripheral_command_target {
+    struct bt_conn *conn;
+    uint16_t run_behavior_handle;
+    uint16_t selected_physical_layout_handle;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
+    uint16_t update_hid_indicators;
+#endif
+};
+
+static int update_peripheral_selected_layout(struct peripheral_command_target *slot,
+                                             uint8_t layout_idx) {
+    if (!central_accepts_work()) {
         return -ENOTCONN;
     }
 
@@ -524,11 +629,17 @@ static int update_peripheral_selected_layout(struct peripheral_slot *slot, uint8
 static void update_peripherals_selected_physical_layout(struct k_work *_work) {
     uint8_t layout_idx = zmk_physical_layouts_get_selected();
     for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
-        if (peripherals[i].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+        k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+        if (!central_accepts_work() || peripherals[i].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+            k_mutex_unlock(&peripheral_event_mutex);
             continue;
         }
-
-        update_peripheral_selected_layout(&peripherals[i], layout_idx);
+        struct peripheral_command_target target = {
+            .conn = bt_conn_ref(peripherals[i].conn),
+            .selected_physical_layout_handle = peripherals[i].selected_physical_layout_handle};
+        k_mutex_unlock(&peripheral_event_mutex);
+        update_peripheral_selected_layout(&target, layout_idx);
+        bt_conn_unref(target.conn);
     }
 }
 
@@ -549,7 +660,7 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
     }
 
     struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
-    if (slot == NULL) {
+    if (!central_accepts_link() || slot == NULL || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED) {
         LOG_ERR("No peripheral state found for connection");
         return BT_GATT_ITER_STOP;
     }
@@ -568,6 +679,7 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             slot->subscribe_params.notify = split_central_notify_func;
             slot->subscribe_params.value = BT_GATT_CCC_NOTIFY;
             split_central_subscribe(conn, &slot->subscribe_params);
+
 #if ZMK_KEYMAP_HAS_SENSORS
         } else if (bt_uuid_cmp(chrc_uuid,
                                BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_SENSOR_STATE_UUID)) == 0) {
@@ -688,6 +800,8 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
     bool subscribed = slot->run_behavior_handle && slot->subscribe_params.value_handle &&
                       slot->selected_physical_layout_handle;
 
+
+
 #if ZMK_KEYMAP_HAS_SENSORS
     subscribed = subscribed && slot->sensor_subscribe_params.value_handle;
 #endif /* ZMK_KEYMAP_HAS_SENSORS */
@@ -707,6 +821,10 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
     }
 #endif // IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
 
+    if (subscribed && !slot->extension_notified) {
+        slot->extension_notified = true;
+        zmk_split_bt_extension_central_ready(conn, slot->generation);
+    }
     return subscribed ? BT_GATT_ITER_STOP : BT_GATT_ITER_CONTINUE;
 }
 
@@ -722,7 +840,7 @@ static uint8_t split_central_service_discovery_func(struct bt_conn *conn,
     LOG_DBG("[ATTRIBUTE] handle %u", attr->handle);
 
     struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
-    if (slot == NULL) {
+    if (!central_accepts_link() || slot == NULL || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED) {
         LOG_ERR("No peripheral state found for connection");
         return BT_GATT_ITER_STOP;
     }
@@ -751,8 +869,24 @@ static void split_central_process_connection(struct bt_conn *conn) {
     LOG_DBG("Current security for connection: %d", bt_conn_get_security(conn));
 
     struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
-    if (slot == NULL) {
+    if (!central_accepts_link() || slot == NULL || slot->state != PERIPHERAL_SLOT_STATE_CONNECTED) {
         LOG_ERR("No peripheral state found for connection");
+        return;
+    }
+
+    /* An extension may require L2 before ordinary split discovery. */
+    if (zmk_split_bt_extension_requires_security() && bt_conn_get_security(conn) < BT_SECURITY_L2) {
+        if (!slot->security_pending) {
+            slot->security_pending = true;
+            err = bt_conn_set_security(conn, BT_SECURITY_L2);
+            if (err && err != -EBUSY) {
+                slot->security_pending = false;
+                LOG_ERR("Split security request failed (%d)", err);
+            }
+            /* Zephyr returns EBUSY when peer-initiated pairing/encryption
+             * is already in flight. Its security_changed callback must
+             * still resume discovery; cancelling pending strands the link. */
+        }
         return;
     }
 
@@ -795,6 +929,9 @@ static int stop_scanning(void) {
 }
 
 static bool split_central_eir_found(const bt_addr_le_t *addr) {
+    if (!central_accepts_link()) {
+        return false;
+    }
     LOG_DBG("Found the split service");
 
     // Reserve peripheral slot. Once the central has bonded to its peripherals,
@@ -810,10 +947,15 @@ static bool split_central_eir_found(const bt_addr_le_t *addr) {
     // Stop scanning so we can connect to the peripheral device.
     int err = stop_scanning();
     if (err < 0) {
+        release_peripheral_slot(slot_idx);
         return false;
     }
 
     LOG_DBG("Initiating new connection");
+    if (!central_accepts_link() || slot->state != PERIPHERAL_SLOT_STATE_CONNECTING) {
+        release_peripheral_slot(slot_idx);
+        return false;
+    }
     struct bt_le_conn_param *param =
         BT_LE_CONN_PARAM(CONFIG_ZMK_SPLIT_BLE_PREF_INT, CONFIG_ZMK_SPLIT_BLE_PREF_INT,
                          CONFIG_ZMK_SPLIT_BLE_PREF_LATENCY, CONFIG_ZMK_SPLIT_BLE_PREF_TIMEOUT);
@@ -883,7 +1025,7 @@ static void split_central_device_found(const bt_addr_le_t *addr, int8_t rssi, ui
 }
 
 static int start_scanning(void) {
-    if (!is_enabled) {
+    if (!central_accepts_link()) {
         LOG_DBG("Not scanning, we're disabled");
         return 0;
     }
@@ -912,6 +1054,11 @@ static int start_scanning(void) {
     int err = bt_le_scan_start(BT_LE_SCAN_PASSIVE, split_central_device_found);
     if (err < 0) {
         LOG_ERR("Scanning failed to start (err %d)", err);
+        // Clear the stale flag so a later retry (e.g. after a connection is
+        // established and BT_DEV_INITIATING is cleared) can actually scan
+        // again. Without this, the second peripheral of a split is never
+        // found after a central reset (the "only one half reconnects" bug).
+        is_scanning = false;
         return err;
     }
 
@@ -922,6 +1069,11 @@ static int start_scanning(void) {
 static void split_central_connected(struct bt_conn *conn, uint8_t conn_err) {
     char addr[BT_ADDR_LE_STR_LEN];
     struct bt_conn_info info;
+
+    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
+    if (!slot) {
+        return;
+    }
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
@@ -943,60 +1095,81 @@ static void split_central_connected(struct bt_conn *conn, uint8_t conn_err) {
 
     LOG_DBG("Connected: %s", addr);
 
-    confirm_peripheral_slot_conn(conn);
+    if (!central_accepts_link() || slot->state == PERIPHERAL_SLOT_STATE_DISCONNECTING) {
+        slot->state = PERIPHERAL_SLOT_STATE_DISCONNECTING;
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+        return;
+    }
+    if (confirm_peripheral_slot_conn(conn) < 0) {
+        return;
+    }
     split_central_process_connection(conn);
     k_work_submit(&notify_status_work);
 }
 
+static void finalize_disconnected_slots(struct k_work *work) {
+    for (int i = 0; i < ARRAY_SIZE(peripherals); i++) {
+        k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+        if (peripherals[i].state == PERIPHERAL_SLOT_STATE_DISCONNECTED) {
+            release_peripheral_slot(i);
+        }
+        k_mutex_unlock(&peripheral_event_mutex);
+    }
+    k_work_submit(&notify_status_work);
+    start_scanning();
+}
+
+static K_WORK_DEFINE(finalize_disconnected_work, finalize_disconnected_slots);
+
 static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
+    int index = peripheral_slot_index_for_conn(conn);
+    if (index < 0) {
+        return;
+    }
     char addr[BT_ADDR_LE_STR_LEN];
-    int err;
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
     LOG_DBG("Disconnected: %s (reason %d)", addr, reason);
 
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
-    struct peripheral_event_wrapper ev = {
-        .source = peripheral_slot_index_for_conn(conn),
-        .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
-                  .data = {.battery_event = {
-                               .level = 0,
-                           }}}};
-
-    k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-    k_work_submit(&peripheral_event_work);
-#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
-
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
     release_peripheral_input_subs(conn);
 #endif
 
-    err = release_peripheral_slot_for_conn(conn);
-
-    if (err < 0) {
-        LOG_WRN("Failed to release peripheral slot (%d)", err);
-    }
-
-    k_work_submit(&notify_status_work);
-
-    start_scanning();
+    /* Keep keymap dispatch on the system work queue, not the Bluetooth RX thread.
+     * The slot and its conn ref remain reserved until that cleanup completes. */
+    k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+    peripherals[index].state = PERIPHERAL_SLOT_STATE_DISCONNECTED;
+    k_mutex_unlock(&peripheral_event_mutex);
+    zmk_split_bt_extension_central_disconnected(conn);
+    k_work_submit(&finalize_disconnected_work);
 }
 
 static void split_central_security_changed(struct bt_conn *conn, bt_security_t level,
                                            enum bt_security_err err) {
     struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
-    if (!slot || !slot->selected_physical_layout_handle) {
+    if (!slot) {
         return;
     }
 
     if (err > 0) {
+        slot->security_pending = false;
+        LOG_ERR("Split security failed (level %u, err %d)", level, err);
         LOG_DBG("Skipping updating the physical layout for peripheral with security error");
         return;
     }
 
     if (level < BT_SECURITY_L2) {
         LOG_DBG("Skipping updating the physical layout for peripheral with insufficient security");
+        return;
+    }
+
+    if (slot->security_pending) {
+        slot->security_pending = false;
+        split_central_process_connection(conn);
+    }
+
+    if (!slot->selected_physical_layout_handle) {
         return;
     }
 
@@ -1016,6 +1189,7 @@ struct k_work_q split_central_split_run_q;
 
 struct central_cmd_wrapper {
     uint8_t source;
+    uint32_t generation;
     struct zmk_split_transport_central_command cmd;
 };
 
@@ -1028,16 +1202,31 @@ void split_central_split_run_callback(struct k_work *work) {
     LOG_DBG("");
 
     while (k_msgq_get(&zmk_split_central_split_run_msgq, &payload_wrapper, K_NO_WAIT) == 0) {
-        if (peripherals[payload_wrapper.source].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+        k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+        if (!central_accepts_work() || payload_wrapper.source >= ARRAY_SIZE(peripherals) ||
+            peripherals[payload_wrapper.source].generation != payload_wrapper.generation ||
+            peripherals[payload_wrapper.source].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+            k_mutex_unlock(&peripheral_event_mutex);
             LOG_ERR("Source not connected");
             continue;
         }
+        /* Copy only command handles, never GATT subscription/discovery storage. */
+        struct peripheral_command_target command_slot = {
+            .conn = bt_conn_ref(peripherals[payload_wrapper.source].conn),
+            .run_behavior_handle = peripherals[payload_wrapper.source].run_behavior_handle,
+            .selected_physical_layout_handle =
+                peripherals[payload_wrapper.source].selected_physical_layout_handle,
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
+            .update_hid_indicators = peripherals[payload_wrapper.source].update_hid_indicators,
+#endif
+        };
+        k_mutex_unlock(&peripheral_event_mutex);
 
         switch (payload_wrapper.cmd.type) {
         case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_INVOKE_BEHAVIOR: {
-            if (!peripherals[payload_wrapper.source].run_behavior_handle) {
+            if (!command_slot.run_behavior_handle) {
                 LOG_ERR("Run behavior handle not found");
-                continue;
+                break;
             }
 
             struct zmk_split_run_behavior_payload payload = {
@@ -1057,8 +1246,7 @@ void split_central_split_run_callback(struct k_work *work) {
             }
 
             int err = bt_gatt_write_without_response(
-                peripherals[payload_wrapper.source].conn,
-                peripherals[payload_wrapper.source].run_behavior_handle, &payload,
+                command_slot.conn, command_slot.run_behavior_handle, &payload,
                 sizeof(struct zmk_split_run_behavior_payload), true);
 
             if (err) {
@@ -1068,13 +1256,13 @@ void split_central_split_run_callback(struct k_work *work) {
         }
         case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_SET_PHYSICAL_LAYOUT:
             update_peripheral_selected_layout(
-                &peripherals[payload_wrapper.source],
+                &command_slot,
                 payload_wrapper.cmd.data.set_physical_layout.layout_idx);
             break;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
         case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_SET_HID_INDICATORS:
             LOG_WRN("do the indicators dance");
-            if (peripherals[payload_wrapper.source].update_hid_indicators == 0) {
+            if (command_slot.update_hid_indicators == 0) {
                 // It appears that sometimes the peripheral is considered connected
                 // before the GATT characteristics have been discovered. If this is
                 // the case, the update_hid_indicators handle will not yet be set.
@@ -1083,8 +1271,7 @@ void split_central_split_run_callback(struct k_work *work) {
             }
 
             int err = bt_gatt_write_without_response(
-                peripherals[payload_wrapper.source].conn,
-                peripherals[payload_wrapper.source].update_hid_indicators,
+                command_slot.conn, command_slot.update_hid_indicators,
                 &payload_wrapper.cmd.data.set_hid_indicators.indicators,
                 sizeof(payload_wrapper.cmd.data.set_hid_indicators.indicators), true);
 
@@ -1095,8 +1282,9 @@ void split_central_split_run_callback(struct k_work *work) {
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
         default:
             LOG_WRN("Unsupported wrapped central command type %d", payload_wrapper.cmd.type);
-            return;
+            break;
         }
+        bt_conn_unref(command_slot.conn);
     }
 }
 
@@ -1172,12 +1360,20 @@ static int split_central_bt_send_command(uint8_t source,
     if (source >= ARRAY_SIZE(peripherals)) {
         return -EINVAL;
     }
+    k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+    if (!central_accepts_work() || peripherals[source].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+        k_mutex_unlock(&peripheral_event_mutex);
+        return -ENOTCONN;
+    }
+    uint32_t generation = peripherals[source].generation;
+    k_mutex_unlock(&peripheral_event_mutex);
 
     switch (cmd.type) {
     case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_SET_HID_INDICATORS:
     case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_SET_PHYSICAL_LAYOUT:
     case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_INVOKE_BEHAVIOR: {
-        struct central_cmd_wrapper wrapper = {.source = source, .cmd = cmd};
+        struct central_cmd_wrapper wrapper = {
+            .source = source, .generation = generation, .cmd = cmd};
         return split_bt_invoke_behavior_payload(wrapper);
     }
     case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_POLL_EVENTS:
@@ -1203,6 +1399,16 @@ static int split_central_bt_get_available_source_ids(uint8_t *sources) {
 }
 
 static int split_central_bt_set_enabled(bool enabled) {
+    if (transport_enabled && !enabled && zmk_split_bt_extension_keep_central_link()) {
+        k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+        for (int i = 0; i < ARRAY_SIZE(peripherals); i++) {
+            clear_peripheral_events(i);
+            memset(peripherals[i].position_state, 0, POSITION_STATE_DATA_LEN);
+        }
+        k_mutex_unlock(&peripheral_event_mutex);
+    }
+    transport_enabled = enabled;
+    enabled = enabled || zmk_split_bt_extension_keep_central_link();
     is_enabled = enabled;
     if (enabled) {
         return start_scanning();
@@ -1213,13 +1419,32 @@ static int split_central_bt_set_enabled(bool enabled) {
         }
 
         for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
-            if (peripherals[i].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+            k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+            if (peripherals[i].state == PERIPHERAL_SLOT_STATE_OPEN) {
+                k_mutex_unlock(&peripheral_event_mutex);
                 continue;
             }
-
-            err = bt_conn_disconnect(peripherals[i].conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-            if (err < 0) {
-                LOG_WRN("Failed to disconnect a peripheral (%d)", err);
+            if (peripherals[i].state == PERIPHERAL_SLOT_STATE_DISCONNECTED) {
+                release_peripheral_slot(i);
+                k_mutex_unlock(&peripheral_event_mutex);
+                continue;
+            }
+            if (peripherals[i].conn != NULL) {
+                struct bt_conn *conn = bt_conn_ref(peripherals[i].conn);
+                peripherals[i].state = PERIPHERAL_SLOT_STATE_DISCONNECTING;
+                clear_peripheral_events(i);
+                k_mutex_unlock(&peripheral_event_mutex);
+                err = bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                bt_conn_unref(conn);
+                if (err < 0) {
+                    LOG_WRN("Failed to disconnect a peripheral (%d)", err);
+                }
+            } else {
+                /* The scan callback may still be inside bt_conn_le_create().
+                 * Let its failure/success callback finish owning this reservation. */
+                peripherals[i].state = PERIPHERAL_SLOT_STATE_DISCONNECTING;
+                clear_peripheral_events(i);
+                k_mutex_unlock(&peripheral_event_mutex);
             }
         }
 
@@ -1249,8 +1474,9 @@ static struct zmk_split_transport_status split_central_bt_get_status() {
     }
 
     return (struct zmk_split_transport_status){
-        .available = !IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START) && settings_loaded,
-        .enabled = is_enabled,
+        .available = zmk_split_bt_transport_available() &&
+                     !IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START) && settings_loaded,
+        .enabled = transport_enabled,
         .connections = conn_status,
     };
 }
@@ -1273,6 +1499,9 @@ static void notify_transport_status(void) {
 
 static int finish_init() {
     settings_loaded = true;
+    if (zmk_split_bt_extension_keep_central_link()) {
+        split_central_bt_set_enabled(false);
+    }
 
     if (!transport_status_cb) {
         return 0;
@@ -1284,7 +1513,54 @@ static int finish_init() {
 void peripheral_event_work_callback(struct k_work *work) {
     struct peripheral_event_wrapper ev;
     while (k_msgq_get(&peripheral_event_msgq, &ev, K_NO_WAIT) == 0) {
+        k_mutex_lock(&peripheral_event_mutex, K_FOREVER);
+        bool accepts = ev.extension_callback ? central_accepts_link() : central_accepts_work();
+        if (!accepts || ev.source >= ARRAY_SIZE(peripherals) ||
+            ev.generation != peripherals[ev.source].generation ||
+            peripherals[ev.source].state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+            k_mutex_unlock(&peripheral_event_mutex);
+            continue;
+        }
+        if (ev.extension_callback) {
+            /* This command belongs to the validated connection generation.
+             * Dispatch on the system queue without holding the link mutex. */
+            k_mutex_unlock(&peripheral_event_mutex);
+            ev.extension_callback(ev.extension_value);
+            continue;
+        }
         LOG_DBG("Trigger key position state change of type %d", ev.event.type);
+        /* Account before dispatch: a behavior may synchronously disable this transport. */
+        if (ev.event.type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT) {
+            uint32_t position = ev.event.data.key_position_event.position;
+            if (position < POSITION_STATE_DATA_LEN * 8) {
+                WRITE_BIT(delivered_positions[ev.source][position / 8], position % 8,
+                          ev.event.data.key_position_event.pressed);
+            }
+        }
         zmk_split_transport_central_peripheral_event_handler(&bt_central, ev.source, ev.event);
+        k_mutex_unlock(&peripheral_event_mutex);
     }
+}
+
+static void clear_peripheral_events(int index) {
+    /* Caller holds peripheral_event_mutex, also used by the event consumer. */
+    peripherals[index].generation++;
+    /* Release only delivered presses, synchronously while the old transport is selected.
+     * Never depend on spare event queue capacity or replay old queued presses. */
+    for (int position = 0; position < POSITION_STATE_DATA_LEN * 8; position++) {
+        if (delivered_positions[index][position / 8] & BIT(position % 8)) {
+            WRITE_BIT(delivered_positions[index][position / 8], position % 8, false);
+            struct zmk_split_transport_peripheral_event ev = {
+                .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+                .data.key_position_event = {.position = position, .pressed = false}};
+            zmk_split_transport_central_peripheral_event_handler(&bt_central, index, ev);
+        }
+    }
+    memset(delivered_positions[index], 0, sizeof(delivered_positions[index]));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    struct zmk_split_transport_peripheral_event ev = {
+        .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
+        .data.battery_event.level = 0};
+    zmk_split_transport_central_peripheral_event_handler(&bt_central, index, ev);
+#endif
 }

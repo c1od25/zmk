@@ -15,6 +15,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/__assert.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/sys/atomic.h>
 
 #include <zmk/debounce.h>
 
@@ -83,6 +84,10 @@ struct kscan_matrix_data {
      * (config->rows * config->cols)
      */
     struct zmk_debounce_state *matrix_state;
+#ifdef CONFIG_ZMK_KSCAN_MATRIX_DEFERRED_GPIO
+    atomic_t enabled;
+    atomic_t irq_pending;
+#endif
 };
 
 struct kscan_matrix_config {
@@ -183,7 +188,15 @@ static void kscan_matrix_irq_callback_handler(const struct device *port, struct 
     struct kscan_matrix_data *data = irq_data->dev->data;
 
     // Disable our interrupts temporarily to avoid re-entry while we scan.
+#ifdef CONFIG_ZMK_KSCAN_MATRIX_DEFERRED_GPIO
+    /* Inputs must be native GPIOs. Never touch blocking output GPIOs here. */
+    kscan_matrix_interrupt_configure(data->dev, GPIO_INT_DISABLE);
+    if (!atomic_get(&data->enabled) || !atomic_cas(&data->irq_pending, 0, 1)) {
+        return;
+    }
+#else
     kscan_matrix_interrupt_disable(data->dev);
+#endif
 
     data->scan_time = k_uptime_get();
 
@@ -203,7 +216,17 @@ static void kscan_matrix_read_continue(const struct device *dev) {
 static void kscan_matrix_read_end(const struct device *dev) {
 #if USE_INTERRUPTS
     // Return to waiting for an interrupt.
-    kscan_matrix_interrupt_enable(dev);
+    int err = kscan_matrix_interrupt_enable(dev);
+#if defined(CONFIG_ZMK_KSCAN_MATRIX_DEFERRED_GPIO) && CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS > 0
+    if (err) {
+        struct kscan_matrix_data *data = dev->data;
+        atomic_set(&data->irq_pending, 1);
+        data->scan_time = k_uptime_get() + CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS;
+        k_work_reschedule(&data->work, K_MSEC(CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS));
+    }
+#else
+    ARG_UNUSED(err);
+#endif
 #else
     struct kscan_matrix_data *data = dev->data;
     const struct kscan_matrix_config *config = dev->config;
@@ -293,7 +316,32 @@ static int kscan_matrix_read(const struct device *dev) {
 static void kscan_matrix_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct kscan_matrix_data *data = CONTAINER_OF(dwork, struct kscan_matrix_data, work);
-    kscan_matrix_read(data->dev);
+#ifdef CONFIG_ZMK_KSCAN_MATRIX_DEFERRED_GPIO
+    if (!atomic_get(&data->enabled)) { return; }
+    if (atomic_clear(&data->irq_pending)) {
+        int err = kscan_matrix_interrupt_disable(data->dev);
+        if (err) {
+#if CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS > 0
+            atomic_set(&data->irq_pending, 1);
+            data->scan_time = k_uptime_get() + CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS;
+            k_work_reschedule(&data->work, K_MSEC(CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS));
+#endif
+            return;
+        }
+    }
+#endif
+    int err = kscan_matrix_read(data->dev);
+#if CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS > 0
+    if (err) {
+#ifdef CONFIG_ZMK_KSCAN_MATRIX_DEFERRED_GPIO
+        atomic_set(&data->irq_pending, 1);
+#endif
+        data->scan_time = k_uptime_get() + CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS;
+        k_work_reschedule(&data->work, K_MSEC(CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS));
+    }
+#else
+    ARG_UNUSED(err);
+#endif
 }
 
 static int kscan_matrix_configure(const struct device *dev, const kscan_callback_t callback) {
@@ -313,12 +361,22 @@ static int kscan_matrix_enable(const struct device *dev) {
     data->scan_time = k_uptime_get();
 
     // Read will automatically start interrupts/polling once done.
+#ifdef CONFIG_ZMK_KSCAN_MATRIX_DEFERRED_GPIO
+    atomic_set(&data->enabled, 1);
+    atomic_set(&data->irq_pending, 1);
+    k_work_reschedule(&data->work, K_NO_WAIT);
+    return 0;
+#else
     return kscan_matrix_read(dev);
+#endif
 }
 
 static int kscan_matrix_disable(const struct device *dev) {
     struct kscan_matrix_data *data = dev->data;
 
+#ifdef CONFIG_ZMK_KSCAN_MATRIX_DEFERRED_GPIO
+    atomic_clear(&data->enabled);
+#endif
     k_work_cancel_delayable(&data->work);
 
 #if USE_INTERRUPTS

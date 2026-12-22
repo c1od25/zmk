@@ -21,11 +21,18 @@ config ZMK_SPLIT_ROLE_CENTRAL
     select BT_GATT_AUTO_DISCOVER_CCC
     select BT_SCAN_WITH_IDENTITY
 
+# Dual-role builds include central.c even when booting as a peripheral.
+config ZMK_SPLIT_DUAL_ROLE
+    select BT_CENTRAL
+    select BT_GATT_CLIENT
+    select BT_GATT_AUTO_DISCOVER_CCC
+    select BT_SCAN_WITH_IDENTITY
+
 # Bump this value needed for concurrent GATT discovery of splits
 config BT_ATT_TX_COUNT
-    default 10 if ZMK_SPLIT_ROLE_CENTRAL
+    default 10 if ZMK_SPLIT_ROLE_CENTRAL || ZMK_SPLIT_DUAL_ROLE
 
-if ZMK_SPLIT_ROLE_CENTRAL
+if ZMK_SPLIT_ROLE_CENTRAL || ZMK_SPLIT_DUAL_ROLE
 
 config ZMK_SPLIT_BLE_CENTRAL_PERIPHERALS
     int "Number of peripherals that will connect to the central."
@@ -90,6 +97,14 @@ config ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE
     int "Max number of key position state events to queue to send to the central"
     default 10
 
+endif # !ZMK_SPLIT_ROLE_CENTRAL
+
+# Host-link connection budget belongs to the central side. A dual-role board
+# takes the central role at runtime (host HID + N split peripherals), so it
+# must not inherit the peripheral-sized defaults even though
+# ZMK_SPLIT_ROLE_CENTRAL is off at build time.
+if !ZMK_SPLIT_ROLE_CENTRAL && !ZMK_SPLIT_DUAL_ROLE
+
 config BT_MAX_PAIRED
     default 1
 
@@ -100,7 +115,7 @@ config BT_MAX_CONN
 config BT_GAP_AUTO_UPDATE_CONN_PARAMS
     default n
 
-endif # !ZMK_SPLIT_ROLE_CENTRAL
+endif # !ZMK_SPLIT_ROLE_CENTRAL && !ZMK_SPLIT_DUAL_ROLE
 
 endmenu
 

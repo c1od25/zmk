@@ -541,6 +541,19 @@ static int save_bindings(void) {
 }
 
 #if IS_ENABLED(CONFIG_ZMK_KEYMAP_LAYER_REORDERING)
+int zmk_keymap_set_layer_order(const uint8_t *order, size_t count) {
+    if (count != ZMK_KEYMAP_LAYERS_LEN || order[0] == UINT8_MAX) { return -EINVAL; }
+    uint32_t seen = 0;
+    bool end = false;
+    for (size_t i = 0; i < count; i++) {
+        if (order[i] == UINT8_MAX) { end = true; continue; }
+        if (end || order[i] >= count || (seen & BIT(order[i]))) { return -EINVAL; }
+        seen |= BIT(order[i]);
+    }
+    memcpy(keymap_layer_orders, order, count);
+    return 0;
+}
+
 static int save_layer_orders(void) {
     int ret = settings_save_one(LAYER_ORDER_SETTINGS_KEY, keymap_layer_orders,
                                 ARRAY_SIZE(keymap_layer_orders));
@@ -718,7 +731,12 @@ int zmk_keymap_apply_position_state(uint8_t source, zmk_keymap_layer_id_t layer_
     return zmk_behavior_invoke_binding(binding, event, pressed);
 }
 
-int zmk_keymap_position_state_changed(uint8_t source, uint32_t position, bool pressed,
+#if IS_ENABLED(CONFIG_ZMK_KEYMAP_CONFIG_SYNC)
+#define keymap_position_state_changed_name keymap_position_state_changed
+#else
+#define keymap_position_state_changed_name zmk_keymap_position_state_changed
+#endif
+int keymap_position_state_changed_name(uint8_t source, uint32_t position, bool pressed,
                                       int64_t timestamp) {
     if (pressed) {
         zmk_keymap_active_behavior_layer[position] = _zmk_keymap_layer_state;
@@ -981,3 +999,34 @@ int keymap_init(void) {
 }
 
 SYS_INIT(keymap_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
+
+__weak int zmk_keymap_commit_config(void) { return zmk_keymap_save_changes(); }
+
+#if IS_ENABLED(CONFIG_ZMK_KEYMAP_CONFIG_SYNC)
+K_MUTEX_DEFINE(keymap_config_mutex);
+static uint8_t config_held[DIV_ROUND_UP(ZMK_KEYMAP_LEN, 8)];
+static int64_t config_last_event;
+
+void zmk_keymap_lock(void) { k_mutex_lock(&keymap_config_mutex, K_FOREVER); }
+void zmk_keymap_unlock(void) { k_mutex_unlock(&keymap_config_mutex); }
+bool zmk_keymap_is_quiescent(void) {
+    for (size_t i = 0; i < sizeof(config_held); i++) {
+        if (config_held[i]) { return false; }
+    }
+    return k_uptime_get() - config_last_event >= 250;
+}
+int zmk_keymap_position_state_changed(uint8_t source, uint32_t position, bool pressed,
+                                      int64_t timestamp) {
+    if (position >= ZMK_KEYMAP_LEN) { return -EINVAL; }
+    zmk_keymap_lock();
+    WRITE_BIT(config_held[position / 8], position % 8, pressed);
+    config_last_event = k_uptime_get();
+    int ret = keymap_position_state_changed(source, position, pressed, timestamp);
+    zmk_keymap_unlock();
+    return ret;
+}
+#else
+void zmk_keymap_lock(void) {}
+void zmk_keymap_unlock(void) {}
+bool zmk_keymap_is_quiescent(void) { return true; }
+#endif

@@ -8,6 +8,7 @@
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/settings/settings.h>
+#include <zmk/keymap.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(zmk, CONFIG_ZMK_LOG_LEVEL);
@@ -19,12 +20,16 @@ LOG_MODULE_REGISTER(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #endif
 
+/* Fixed peripherals load settings too, but do not link keymap.c. */
+__weak void zmk_keymap_settings_loaded(void) {}
+
 int main(void) {
     LOG_INF("Welcome to ZMK!\n");
 
 #if IS_ENABLED(CONFIG_SETTINGS)
     settings_subsys_init();
     settings_load();
+    zmk_keymap_settings_loaded();
 #endif
 
 #ifdef CONFIG_ZMK_DISPLAY

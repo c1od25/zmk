@@ -133,7 +133,9 @@ menu "Output Types"
 
 config ZMK_USB
     bool "USB"
-    depends on (!ZMK_SPLIT || (ZMK_SPLIT && ZMK_SPLIT_ROLE_CENTRAL))
+    # lab fork: 放行 split dual-role 板启用 USB（lab_esb_v1 左半区调试用 CDC ACM 串口；
+    # peripheral 角色下 keymap 不运行，USB HID 不产生键码）
+    depends on (!ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL || ZMK_SPLIT_DUAL_ROLE)
     select USB
     select USB_DEVICE_STACK
     select USB_DEVICE_HID
@@ -170,6 +172,13 @@ menuconfig ZMK_BLE
     imply ZMK_BATTERY_REPORTING if !ARCH_POSIX
 
 if ZMK_BLE
+
+config ZMK_BLE_HID
+    bool "BLE HID over GATT host service"
+    default y
+    help
+      Enable the host-facing HOGP service and host BLE advertising data.
+      Disable this on a split-only BLE peripheral.
 
 config ZMK_BLE_EXPERIMENTAL_CONN
     bool "Experimental BLE connection changes"
@@ -644,6 +653,15 @@ config ZMK_BATTERY_REPORT_INTERVAL
     depends on ZMK_BATTERY_REPORTING
     int "Battery level report interval in seconds"
 
+config ZMK_BATTERY_REPORT_INTERVAL_MS
+    depends on ZMK_BATTERY_REPORTING
+    int "Battery level report interval override in milliseconds"
+    range 0 3600000
+    default 0
+    help
+      Use this interval when nonzero. Zero preserves the existing seconds-based
+      ZMK_BATTERY_REPORT_INTERVAL setting.
+
 config ZMK_LOW_PRIORITY_WORK_QUEUE
     bool "Work queue for low priority items"
 
@@ -725,3 +743,8 @@ osource "$(ZMK_CONFIG)/boards/shields/*/Kconfig.shield"
 rsource "Kconfig.defaults"
 
 source "Kconfig.zephyr"
+
+config ZMK_KEYMAP_CONFIG_SYNC
+    bool "Serialize runtime keymap configuration import"
+    default n
+    depends on ZMK_KEYMAP_SETTINGS_STORAGE

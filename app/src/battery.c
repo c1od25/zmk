@@ -137,7 +137,10 @@ K_TIMER_DEFINE(battery_timer, zmk_battery_timer, NULL);
 
 static void zmk_battery_start_reporting() {
     if (device_is_ready(battery)) {
-        k_timer_start(&battery_timer, K_NO_WAIT, K_SECONDS(CONFIG_ZMK_BATTERY_REPORT_INTERVAL));
+        k_timeout_t interval = CONFIG_ZMK_BATTERY_REPORT_INTERVAL_MS > 0
+                                   ? K_MSEC(CONFIG_ZMK_BATTERY_REPORT_INTERVAL_MS)
+                                   : K_SECONDS(CONFIG_ZMK_BATTERY_REPORT_INTERVAL);
+        k_timer_start(&battery_timer, K_NO_WAIT, interval);
     }
 }
 

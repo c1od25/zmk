@@ -39,6 +39,11 @@ static int tog_keymap_binding_pressed(struct zmk_behavior_binding *binding,
     case OFF:
         return zmk_keymap_layer_deactivate(binding->param1, cfg->locking);
     case FLIP:
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LAYER_DELEGATE)
+        if (zmk_behavior_layer_flip(event.position, binding->param1, cfg->locking)) {
+            return ZMK_BEHAVIOR_OPAQUE;
+        }
+#endif
         return zmk_keymap_layer_toggle(binding->param1, cfg->locking);
     default:
         return -ENOTSUP;

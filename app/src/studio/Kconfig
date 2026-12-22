@@ -3,7 +3,9 @@
 
 menuconfig ZMK_STUDIO
     bool "Studio Support"
-    select ZMK_STUDIO_RPC if !ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL
+    # A DUAL_ROLE half can be the central at runtime, so it needs the RPC side
+    # compiled even though ZMK_SPLIT_ROLE_CENTRAL is off at build time.
+    select ZMK_STUDIO_RPC if !ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL || ZMK_SPLIT_DUAL_ROLE
     select PM_DEVICE # Needed for physical layout switching
     help
       Add firmware support for realtime keymap updates (ZMK Studio)
@@ -49,12 +51,28 @@ menuconfig ZMK_STUDIO_RPC
 
 if ZMK_STUDIO_RPC
 
+config ZMK_STUDIO_KEY_POSITION_OFFSET
+    int "First global key position exposed to Studio"
+    range 0 65535
+    default 0
+
+config ZMK_STUDIO_KEY_POSITION_COUNT
+    int "Number of positions exposed (0 = all remaining)"
+    range 0 65535
+    default 0
+
 menu "Transports"
 
 DT_CHOSEN_ZMK_STUDIO_RPC_UART := zmk,studio-rpc-uart
 
+config ZMK_STUDIO_EXTERNAL_USB_TRANSPORT
+    bool
+    help
+      Selected by a module that registers its own USB Studio RPC transport.
+
 config ZMK_STUDIO_TRANSPORT_UART
     bool "Serial"
+    depends on !ZMK_STUDIO_EXTERNAL_USB_TRANSPORT
     select SERIAL
     select RING_BUFFER
     default y if $(dt_chosen_enabled,$(DT_CHOSEN_ZMK_STUDIO_RPC_UART))

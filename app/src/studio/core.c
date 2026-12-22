@@ -48,3 +48,5 @@ void zmk_studio_core_unlock() {
 }
 
 void zmk_studio_core_lock() { set_state(ZMK_STUDIO_CORE_LOCK_STATE_LOCKED); }
+
+void zmk_studio_core_unlock_external(void) { zmk_studio_core_unlock(); }

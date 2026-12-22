@@ -18,6 +18,11 @@ LOG_MODULE_DECLARE(zmk_studio, CONFIG_ZMK_STUDIO_LOG_LEVEL);
 
 #include <pb_encode.h>
 
+#define STUDIO_OFFSET CONFIG_ZMK_STUDIO_KEY_POSITION_OFFSET
+#define STUDIO_COUNT (CONFIG_ZMK_STUDIO_KEY_POSITION_COUNT ? \
+                      CONFIG_ZMK_STUDIO_KEY_POSITION_COUNT : ZMK_KEYMAP_LEN - STUDIO_OFFSET)
+BUILD_ASSERT(STUDIO_OFFSET + STUDIO_COUNT <= ZMK_KEYMAP_LEN);
+
 ZMK_RPC_SUBSYSTEM(keymap)
 
 #define KEYMAP_RESPONSE(type, ...) ZMK_RPC_RESPONSE(keymap, type, __VA_ARGS__)
@@ -26,7 +31,7 @@ ZMK_RPC_SUBSYSTEM(keymap)
 static bool encode_layer_bindings(pb_ostream_t *stream, const pb_field_t *field, void *const *arg) {
     const zmk_keymap_layer_id_t layer_id = *(uint8_t *)*arg;
 
-    for (int b = 0; b < ZMK_KEYMAP_LEN; b++) {
+    for (int b = STUDIO_OFFSET; b < STUDIO_OFFSET + STUDIO_COUNT; b++) {
         const struct zmk_behavior_binding *binding =
             zmk_keymap_get_layer_binding_at_idx(layer_id, b);
 
@@ -128,6 +133,10 @@ zmk_studio_Response set_layer_binding(const zmk_studio_Request *req) {
     const zmk_keymap_SetLayerBindingRequest *set_req =
         &req->subsystem.keymap.request_type.set_layer_binding;
 
+    if (set_req->key_position >= STUDIO_COUNT) {
+        return KEYMAP_RESPONSE(set_layer_binding,
+            zmk_keymap_SetLayerBindingResponse_SET_LAYER_BINDING_RESP_INVALID_LOCATION);
+    }
     zmk_behavior_local_id_t bid = set_req->binding.behavior_id;
 
     const char *behavior_name = zmk_behavior_find_behavior_name_from_local_id(bid);
@@ -151,7 +160,7 @@ zmk_studio_Response set_layer_binding(const zmk_studio_Request *req) {
             zmk_keymap_SetLayerBindingResponse_SET_LAYER_BINDING_RESP_INVALID_PARAMETERS);
     }
 
-    ret = zmk_keymap_set_layer_binding_at_idx(set_req->layer_id, set_req->key_position, binding);
+    ret = zmk_keymap_set_layer_binding_at_idx(set_req->layer_id, set_req->key_position + STUDIO_OFFSET, binding);
 
     if (ret < 0) {
         LOG_WRN("Setting the binding failed with %d", ret);
@@ -210,7 +219,7 @@ zmk_studio_Response save_changes(const zmk_studio_Request *req) {
         return KEYMAP_RESPONSE(save_changes, resp);
     }
 
-    ret = zmk_keymap_save_changes();
+    ret = zmk_keymap_commit_config();
     if (ret < 0) {
         LOG_WRN("Failed to save keymap changes (%d)", ret);
         map_errno_to_save_resp(ret, &resp);
@@ -241,7 +250,10 @@ zmk_studio_Response discard_changes(const zmk_studio_Request *req) {
     return KEYMAP_RESPONSE(discard_changes, true);
 }
 
-static int keymap_settings_reset(void) { return zmk_keymap_reset_settings(); }
+static int keymap_settings_reset(void) {
+    int ret = zmk_keymap_reset_settings();
+    return ret < 0 ? ret : zmk_keymap_commit_config();
+}
 
 ZMK_RPC_SUBSYSTEM_SETTINGS_RESET(keymap, keymap_settings_reset);
 
@@ -265,7 +277,7 @@ static bool encode_layout_name(pb_ostream_t *stream, const pb_field_t *field, vo
 static bool encode_layout_keys(pb_ostream_t *stream, const pb_field_t *field, void *const *arg) {
     struct zmk_physical_layout *layout = (struct zmk_physical_layout *)*arg;
 
-    for (int kp = 0; kp < layout->keys_len; kp++) {
+    for (int kp = STUDIO_OFFSET; kp < MIN(layout->keys_len, STUDIO_OFFSET + STUDIO_COUNT); kp++) {
         const struct zmk_key_physical_attrs *layout_kp = &layout->keys[kp];
 
         if (!pb_encode_tag_for_field(stream, field)) {

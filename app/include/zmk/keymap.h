@@ -52,6 +52,11 @@ int zmk_keymap_layer_activate(zmk_keymap_layer_id_t layer, bool locking);
 int zmk_keymap_layer_deactivate(zmk_keymap_layer_id_t layer, bool locking);
 int zmk_keymap_layer_toggle(zmk_keymap_layer_id_t layer, bool locking);
 int zmk_keymap_layer_to(zmk_keymap_layer_id_t layer, bool locking);
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LAYER_DELEGATE)
+/* Return true to consume the operation, false for the standard keymap path. */
+bool zmk_behavior_layer_hold(uint32_t position, uint32_t layer, bool pressed, bool locking);
+bool zmk_behavior_layer_flip(uint32_t position, uint32_t layer, bool locking);
+#endif
 const char *zmk_keymap_layer_name(zmk_keymap_layer_id_t layer);
 
 const struct zmk_behavior_binding *zmk_keymap_get_layer_binding_at_idx(zmk_keymap_layer_id_t layer,
@@ -94,3 +99,14 @@ int zmk_keymap_position_state_changed(uint8_t source, uint32_t position, bool pr
         .param2 = COND_CODE_0(DT_PHA_HAS_CELL_AT_IDX(drv_inst, bindings, idx, param2), (0),        \
                               (DT_PHA_BY_IDX(drv_inst, bindings, idx, param2))),                   \
     }
+
+/* Serialize Studio transactions and background configuration import. The
+ * position path shares this lock so an import cannot split a key event. */
+void zmk_keymap_lock(void);
+void zmk_keymap_unlock(void);
+bool zmk_keymap_is_quiescent(void);
+/* Optional module hooks; called after settings load and before Studio save. */
+void zmk_keymap_settings_loaded(void);
+int zmk_keymap_commit_config(void);
+
+int zmk_keymap_set_layer_order(const uint8_t *order, size_t count);

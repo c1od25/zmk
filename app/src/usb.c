@@ -61,6 +61,11 @@ void usb_status_cb(enum usb_dc_status_code status, const uint8_t *params) {
         return;
     }
 
+    /* Zephyr also uses CONFIGURED to signal SET_CONFIGURATION(0). */
+    if (status == USB_DC_CONFIGURED && params && *params == 0) {
+        status = USB_DC_RESET;
+    }
+
 #if IS_ENABLED(CONFIG_ZMK_USB_BOOT)
     if (status == USB_DC_RESET) {
         zmk_usb_hid_set_protocol(HID_PROTOCOL_REPORT);
@@ -72,6 +77,9 @@ void usb_status_cb(enum usb_dc_status_code status, const uint8_t *params) {
     } else {
         is_configured = false;
     }
+#if IS_ENABLED(CONFIG_ZMK_USB_HID_ASYNC_QUEUE)
+    zmk_usb_hid_status_changed(status);
+#endif
     k_work_submit(&usb_status_notifier_work);
 };
 

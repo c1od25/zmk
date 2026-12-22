@@ -69,11 +69,18 @@ static int note_activity(void) {
     return set_state(ZMK_ACTIVITY_ACTIVE);
 }
 
+__weak bool zmk_activity_should_stay_active(void) { return false; }
+
+__weak uint32_t zmk_activity_idle_timeout_ms(void) { return MAX_IDLE_MS; }
+
 static int activity_event_listener(const zmk_event_t *eh) { return note_activity(); }
 
 void activity_work_handler(struct k_work *work) {
-    int32_t current = k_uptime_get();
-    int32_t inactive_time = current - activity_last_uptime;
+    if (zmk_activity_should_stay_active()) {
+        note_activity();
+        return;
+    }
+    uint32_t inactive_time = k_uptime_get_32() - activity_last_uptime;
 #if IS_ENABLED(CONFIG_ZMK_SLEEP)
     if (inactive_time > MAX_SLEEP_MS && !is_usb_power_present()) {
         // Put devices in suspend power mode before sleeping
@@ -86,11 +93,12 @@ void activity_work_handler(struct k_work *work) {
         }
 
         sys_poweroff();
-    } else
+        return;
+    }
 #endif /* IS_ENABLED(CONFIG_ZMK_SLEEP) */
-        if (inactive_time > MAX_IDLE_MS) {
-            set_state(ZMK_ACTIVITY_IDLE);
-        }
+    uint32_t idle_timeout = zmk_activity_idle_timeout_ms();
+    set_state(idle_timeout && inactive_time > idle_timeout ? ZMK_ACTIVITY_IDLE
+                                                          : ZMK_ACTIVITY_ACTIVE);
 }
 
 K_WORK_DEFINE(activity_work, activity_work_handler);

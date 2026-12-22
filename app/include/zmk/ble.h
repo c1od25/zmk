@@ -12,7 +12,7 @@
 #define ZMK_BLE_IS_CENTRAL                                                                         \
     (IS_ENABLED(CONFIG_ZMK_SPLIT_BLE) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL))
 
-#if ZMK_BLE_IS_CENTRAL
+#if ZMK_BLE_IS_CENTRAL || IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
 #define ZMK_BLE_PROFILE_COUNT (CONFIG_BT_MAX_PAIRED - CONFIG_ZMK_SPLIT_BLE_CENTRAL_PERIPHERALS)
 #define ZMK_SPLIT_BLE_PERIPHERAL_COUNT CONFIG_ZMK_SPLIT_BLE_CENTRAL_PERIPHERALS
 #else
@@ -20,6 +20,17 @@
 #endif
 
 void zmk_ble_clear_bonds(void);
+/* Override with a nonblocking mode snapshot; the default preserves normal ZMK. */
+bool zmk_endpoint_policy_host_ble_available(void);
+/* Runtime endpoint gates for tri-mode halves. */
+bool zmk_endpoint_policy_usb_available(void);
+bool zmk_endpoint_policy_ble_available(void);
+/* Attempt old-endpoint all-up before closing the hook (system workqueue
+ * zmk_endpoint_clear_reports uses zmk_hog_send_exit_release), then call after mode changes.
+ * Invalidates queued HOG immediately; radio reconciliation is asynchronous. */
+void zmk_ble_reconcile_host_mode(void);
+int update_advertising(void);
+
 int zmk_ble_prof_next(void);
 int zmk_ble_prof_prev(void);
 int zmk_ble_prof_select(uint8_t index);
@@ -44,6 +55,6 @@ int zmk_ble_unpair_all(void);
 
 int zmk_ble_set_device_name(char *name);
 
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) || IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
 int zmk_ble_put_peripheral_addr(const bt_addr_le_t *addr);
-#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) */
+#endif /* central or dual-role split */

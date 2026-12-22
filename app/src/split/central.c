@@ -9,6 +9,7 @@
 #include <zmk/stdlib.h>
 #include <zmk/split/transport/central.h>
 #include <zmk/split/central.h>
+#include <zmk/split/role.h>
 #include <zmk/hid_indicators_types.h>
 #include <zmk/pointing/input_split.h>
 
@@ -23,16 +24,16 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 const struct zmk_split_transport_central *active_transport;
 
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_CENTRAL_BATTERY_CACHE)
 
 static uint8_t peripheral_battery_levels[ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT] = {0};
 
-#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_CENTRAL_BATTERY_CACHE)
 
 int zmk_split_transport_central_peripheral_event_handler(
     const struct zmk_split_transport_central *transport, uint8_t source,
     struct zmk_split_transport_peripheral_event ev) {
-    if (transport != active_transport) {
+    if (!transport || transport != active_transport || source >= ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT) {
         // Ignoring events from non-active transport
         LOG_WRN("Ignoring peripheral event from non-active transport");
         return -EINVAL;
@@ -53,7 +54,7 @@ int zmk_split_transport_central_peripheral_event_handler(
             ev.data.input_event.value, ev.data.input_event.sync);
     }
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_CENTRAL_BATTERY_CACHE)
     case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT: {
         struct zmk_peripheral_battery_state_changed battery_ev = {
             .source = source,
@@ -80,6 +81,14 @@ int zmk_split_transport_central_peripheral_event_handler(
 
 int zmk_split_central_invoke_behavior(uint8_t source, struct zmk_behavior_binding *binding,
                                       struct zmk_behavior_binding_event event, bool state) {
+    if (source >= ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT) {
+        return -EINVAL;
+    }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (!zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
     if (!active_transport || !active_transport->api || !active_transport->api->send_command) {
         return -ENODEV;
     }
@@ -113,6 +122,11 @@ int zmk_split_central_invoke_behavior(uint8_t source, struct zmk_behavior_bindin
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 
 int zmk_split_central_update_hid_indicator(zmk_hid_indicators_t indicators) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (!zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
     if (!active_transport || !active_transport->api ||
         !active_transport->api->get_available_source_ids || !active_transport->api->send_command) {
         return -ENODEV;
@@ -138,7 +152,8 @@ int zmk_split_central_update_hid_indicator(zmk_hid_indicators_t indicators) {
                 },
         };
 
-    for (size_t i = 0; i < ret; i++) {
+    const int count = ret;
+    for (size_t i = 0; i < count; i++) {
         ret = active_transport->api->send_command(source_ids[i], command);
         if (ret < 0) {
             return ret;
@@ -150,7 +165,7 @@ int zmk_split_central_update_hid_indicator(zmk_hid_indicators_t indicators) {
 
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 
-#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_CENTRAL_BATTERY_CACHE)
 
 int zmk_split_central_get_peripheral_battery_level(uint8_t source, uint8_t *level) {
     if (source >= ARRAY_SIZE(peripheral_battery_levels)) {
@@ -161,34 +176,40 @@ int zmk_split_central_get_peripheral_battery_level(uint8_t source, uint8_t *leve
     return 0;
 }
 
-#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_CENTRAL_BATTERY_CACHE)
 
 static int select_first_available_transport(void) {
+    static bool retry_enable;
     // Transports are sorted by priority, so find the first
     // One that's available, and enable it. Any transport that
     // Doesn't support `get_status` is assumed to be always
     // available and fully connected.
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (!zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
     STRUCT_SECTION_FOREACH(zmk_split_transport_central, t) {
         if (!t->api->get_status || t->api->get_status().available) {
 
             if (active_transport == t) {
-                LOG_DBG("First available is already selected, moving on");
-                return 0;
-            }
-
-            if (active_transport && active_transport->api->set_enabled) {
+                if (!retry_enable) {
+                    return 0;
+                }
+            } else if (active_transport && active_transport->api->set_enabled) {
                 int err = active_transport->api->set_enabled(false);
                 if (err < 0) {
                     LOG_WRN("Error disabling previously selected split transport (%d)", err);
                 }
             }
 
+            // Publish before synchronous callbacks; retain failed targets for later disable.
             active_transport = t;
-            int err = 0;
-            if (active_transport->api->set_enabled) {
-                err = active_transport->api->set_enabled(true);
+            retry_enable = false;
+            int err = t->api->set_enabled ? t->api->set_enabled(true) : 0;
+            if (active_transport == t) {
+                retry_enable = err < 0;
             }
-
             return err;
         }
     }
@@ -211,6 +232,20 @@ static int transport_status_changed_cb(const struct zmk_split_transport_central 
 
     return 0;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+int zmk_split_central_transport_refresh(void) {
+    int rc = select_first_available_transport();
+    if (rc == -ENODEV && active_transport && active_transport->api->set_enabled) {
+        int disable_rc = active_transport->api->set_enabled(false);
+        active_transport = NULL;
+        if (disable_rc < 0) {
+            return disable_rc;
+        }
+    }
+    return rc;
+}
+#endif
 
 static int central_init(void) {
     STRUCT_SECTION_FOREACH(zmk_split_transport_central, t) {

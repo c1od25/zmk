@@ -6,11 +6,15 @@
 
 #include <zephyr/init.h>
 #include <zephyr/settings/settings.h>
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+#include <zephyr/bluetooth/conn.h>
+#endif
 
 #include <stdio.h>
 
 #include <zmk/ble.h>
 #include <zmk/endpoints.h>
+#include <zmk/split/role.h>
 #include <zmk/hid.h>
 #include <dt-bindings/zmk/hid_usage_pages.h>
 #include <zmk/usb_hid.h>
@@ -24,6 +28,9 @@
 #include <zephyr/logging/log.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
+
+/* USB-only images do not link ble.c. Keep the USB fallback with endpoints. */
+__weak bool zmk_endpoint_policy_usb_available(void) { return true; }
 
 // Name of the subtree for endpoint-related settings
 #define SETTING_SUBTREE "endpoints"
@@ -127,14 +134,14 @@ int zmk_endpoint_instance_to_index(struct zmk_endpoint_instance endpoint) {
 int zmk_endpoint_set_preferred_transport(enum zmk_transport transport) {
     LOG_DBG("Selected endpoint transport %d", transport);
 
-    if (preferred_transport == transport) {
-        return 0;
+    if (preferred_transport != transport) {
+        preferred_transport = transport;
+        endpoints_save_preferred();
     }
 
-    preferred_transport = transport;
-
-    endpoints_save_preferred();
-
+    /* A mode change can make an unchanged preference usable, e.g. BLE was
+     * already preferred while disconnected and becomes available after the
+     * tri-mode switch enters BLE. */
     update_current_endpoint();
 
     return 0;
@@ -248,6 +255,9 @@ static int send_consumer_report(void) {
 }
 
 int zmk_endpoint_send_report(uint16_t usage_page) {
+    if (!zmk_split_role_is_central()) {
+        return 0;
+    }
     LOG_DBG("usage page 0x%02X", usage_page);
     switch (usage_page) {
     case HID_USAGE_KEY:
@@ -263,6 +273,9 @@ int zmk_endpoint_send_report(uint16_t usage_page) {
 
 #if IS_ENABLED(CONFIG_ZMK_POINTING)
 int zmk_endpoint_send_mouse_report() {
+    if (!zmk_split_role_is_central()) {
+        return 0;
+    }
     switch (current_instance.transport) {
     case ZMK_TRANSPORT_NONE:
         return 0;
@@ -407,7 +420,7 @@ SETTINGS_STATIC_HANDLER_DEFINE(endpoints, SETTING_SUBTREE, NULL, endpoint_settin
 
 static bool is_usb_ready(void) {
 #if IS_ENABLED(CONFIG_ZMK_USB)
-    return zmk_usb_is_hid_ready();
+    return zmk_endpoint_policy_usb_available() && zmk_usb_is_hid_ready();
 #else
     return false;
 #endif
@@ -415,7 +428,7 @@ static bool is_usb_ready(void) {
 
 static bool is_ble_ready(void) {
 #if IS_ENABLED(CONFIG_ZMK_BLE)
-    return zmk_ble_active_profile_is_connected();
+    return zmk_endpoint_policy_ble_available() && zmk_ble_active_profile_is_connected();
 #else
     return false;
 #endif
@@ -475,6 +488,25 @@ void zmk_endpoint_clear_reports(void) {
     zmk_hid_mouse_clear();
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
 
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+    if (current_instance.transport == ZMK_TRANSPORT_BLE &&
+        k_current_get() == k_work_queue_thread_get(&k_sys_work_q)) {
+        /* Mode teardown runs here before the gate closes. Bypass the report
+         * queue that reconciliation will purge, retaining the old connection. */
+        if (current_instance.ble.profile_index == zmk_ble_active_profile_index()) {
+            struct bt_conn *conn = zmk_ble_active_profile_conn();
+            if (conn) {
+                int err = zmk_hog_send_exit_release(conn);
+                bt_conn_unref(conn);
+                if (err) {
+                    LOG_WRN("BLE exit release not admitted (%d)", err);
+                }
+            }
+        }
+        return;
+    }
+#endif
+    /* Other contexts retain asynchronous, best-effort clear semantics. */
     zmk_endpoint_send_report(HID_USAGE_KEY);
     zmk_endpoint_send_report(HID_USAGE_CONSUMER);
 }
@@ -484,7 +516,19 @@ static void update_current_endpoint(void) {
 
     if (!zmk_endpoint_instance_eq(new_instance, current_instance)) {
         // Cancel all current keypresses so keys don't stay held on the old endpoint.
-        zmk_endpoint_clear_reports();
+        /* A profile event arrives after active_profile changed. Do not send the
+         * old endpoint's all-up to the newly selected host. */
+        if (current_instance.transport != ZMK_TRANSPORT_BLE ||
+            zmk_endpoint_instance_eq(current_instance,
+                                     get_instance_from_transport(ZMK_TRANSPORT_BLE))) {
+            zmk_endpoint_clear_reports();
+        } else {
+            zmk_hid_keyboard_clear();
+            zmk_hid_consumer_clear();
+#if IS_ENABLED(CONFIG_ZMK_POINTING)
+            zmk_hid_mouse_clear();
+#endif
+        }
 
         current_instance = new_instance;
 

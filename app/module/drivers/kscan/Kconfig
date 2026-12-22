@@ -108,6 +108,19 @@ config ZMK_KSCAN_MATRIX_POLLING
 config ZMK_KSCAN_DIRECT_POLLING
     bool "Poll for key event triggers instead of using interrupts on direct wired boards."
 
+config ZMK_KSCAN_MATRIX_DEFERRED_GPIO
+    bool "Defer matrix output GPIO operations from ISR to workqueue"
+    depends on ZMK_KSCAN_GPIO_MATRIX && !ZMK_KSCAN_MATRIX_POLLING
+    help
+        Use with native input GPIOs and outputs on blocking GPIO expanders,
+        such as an SPI shift register. The ISR masks only the native inputs;
+        output changes and scanning execute on the workqueue.
+
+config ZMK_KSCAN_GPIO_ERROR_RETRY_MS
+    int "Retry interval after a GPIO scan error (0 disables retries)"
+    default 0
+    range 0 1000
+
 config ZMK_KSCAN_DEBOUNCE_PRESS_MS
     int "Debounce time for key press in milliseconds."
     default -1

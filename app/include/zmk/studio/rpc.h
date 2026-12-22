@@ -215,6 +215,15 @@ zmk_studio_Response zmk_rpc_subsystem_delegate_to_subs(const struct zmk_rpc_subs
                                                        const zmk_studio_Request *req,
                                                        uint8_t which_req);
 
+/**
+ * @brief Board policy veto for transport selection.
+ *
+ * Weak default accepts every transport. Boards that know better (see
+ * `zmk/studio/lab_selector.h`) override it so an unsupported mode reports
+ * "unavailable" instead of leaving a client talking to nothing.
+ */
+bool zmk_studio_transport_allowed(enum zmk_transport transport);
+
 struct ring_buf *zmk_rpc_get_tx_buf(void);
 struct ring_buf *zmk_rpc_get_rx_buf(void);
 void zmk_rpc_rx_notify(void);

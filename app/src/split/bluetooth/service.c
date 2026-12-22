@@ -15,6 +15,7 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/uuid.h>
 
 #include <drivers/behavior.h>
@@ -23,10 +24,13 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/matrix.h>
 #include <zmk/physical_layouts.h>
 #include <zmk/split/transport/peripheral.h>
+#include <zmk/split/role.h>
 #include <zmk/split/bluetooth/uuid.h>
 #include <zmk/split/bluetooth/service.h>
+#include <zmk/split/bluetooth/extension.h>
 
 #include "peripheral.h"
+#include "service.h"
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 #include <zmk/events/hid_indicators_changed.h>
@@ -53,13 +57,25 @@ static void split_svc_sensor_state_ccc(const struct bt_gatt_attr *attr, uint16_t
 
 static uint8_t num_of_positions = ZMK_KEYMAP_LEN;
 static uint8_t position_state[POS_STATE_LEN];
+static bool position_state_active;
+static atomic_t service_generation;
+K_MUTEX_DEFINE(position_state_mutex);
+
+static bool service_accepts_commands(void) {
+    /* Indicator/layout producers and consumers hold position_state_mutex. */
+    return position_state_active &&
+           (!IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE) || !zmk_split_role_is_central());
+}
 
 static struct zmk_split_run_behavior_payload behavior_run_payload;
 
 static ssize_t split_svc_pos_state(struct bt_conn *conn, const struct bt_gatt_attr *attrs,
                                    void *buf, uint16_t len, uint16_t offset) {
-    return bt_gatt_attr_read(conn, attrs, buf, len, offset, &position_state,
-                             sizeof(position_state));
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    ssize_t ret = bt_gatt_attr_read(conn, attrs, buf, len, offset, &position_state,
+                                  sizeof(position_state));
+    k_mutex_unlock(&position_state_mutex);
+    return ret;
 }
 
 static ssize_t split_svc_run_behavior(struct bt_conn *conn, const struct bt_gatt_attr *attrs,
@@ -75,14 +91,26 @@ static void split_svc_pos_state_ccc(const struct bt_gatt_attr *attr, uint16_t va
     LOG_DBG("value %d", value);
 }
 
+
+
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 
 static zmk_hid_indicators_t hid_indicators = 0;
+static atomic_val_t indicators_generation;
 
 static void split_svc_update_indicators_callback(struct k_work *work) {
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    if (!service_accepts_commands() || indicators_generation != atomic_get(&service_generation)) {
+        k_mutex_unlock(&position_state_mutex);
+        return;
+    }
     LOG_DBG("Raising HID indicators changed event: %x", hid_indicators);
-    raise_zmk_hid_indicators_changed(
-        (struct zmk_hid_indicators_changed){.indicators = hid_indicators});
+    struct zmk_split_transport_central_command cmd = {
+        .type = ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_SET_HID_INDICATORS,
+        .data.set_hid_indicators.indicators = hid_indicators};
+    /* Admitted snapshots are in flight; dispatch may re-enter lifecycle code. */
+    k_mutex_unlock(&position_state_mutex);
+    zmk_split_transport_peripheral_command_handler(zmk_split_transport_peripheral_bt(), cmd);
 }
 
 static K_WORK_DEFINE(split_svc_update_indicators_work, split_svc_update_indicators_callback);
@@ -90,11 +118,19 @@ static K_WORK_DEFINE(split_svc_update_indicators_work, split_svc_update_indicato
 static ssize_t split_svc_update_indicators(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                            const void *buf, uint16_t len, uint16_t offset,
                                            uint8_t flags) {
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    if (!service_accepts_commands()) {
+        k_mutex_unlock(&position_state_mutex);
+        return BT_GATT_ERR(BT_ATT_ERR_WRITE_NOT_PERMITTED);
+    }
     if (offset + len > sizeof(zmk_hid_indicators_t)) {
+        k_mutex_unlock(&position_state_mutex);
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
 
     memcpy((uint8_t *)&hid_indicators + offset, buf, len);
+    indicators_generation = atomic_get(&service_generation);
+    k_mutex_unlock(&position_state_mutex);
 
     k_work_submit(&split_svc_update_indicators_work);
 
@@ -104,10 +140,21 @@ static ssize_t split_svc_update_indicators(struct bt_conn *conn, const struct bt
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
 
 static uint8_t selected_phys_layout = 0;
+static atomic_val_t layout_generation;
 
 static void split_svc_select_phys_layout_callback(struct k_work *work) {
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    if (!service_accepts_commands() || layout_generation != atomic_get(&service_generation)) {
+        k_mutex_unlock(&position_state_mutex);
+        return;
+    }
     LOG_DBG("Selecting physical layout after GATT write of %d", selected_phys_layout);
-    zmk_physical_layouts_select(selected_phys_layout);
+    struct zmk_split_transport_central_command cmd = {
+        .type = ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_SET_PHYSICAL_LAYOUT,
+        .data.set_physical_layout.layout_idx = selected_phys_layout};
+    /* Do not hold the state mutex across layout selection/event dispatch. */
+    k_mutex_unlock(&position_state_mutex);
+    zmk_split_transport_peripheral_command_handler(zmk_split_transport_peripheral_bt(), cmd);
 }
 
 static K_WORK_DEFINE(split_svc_select_phys_layout_work, split_svc_select_phys_layout_callback);
@@ -115,11 +162,19 @@ static K_WORK_DEFINE(split_svc_select_phys_layout_work, split_svc_select_phys_la
 static ssize_t split_svc_select_phys_layout(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                             const void *buf, uint16_t len, uint16_t offset,
                                             uint8_t flags) {
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    if (!service_accepts_commands()) {
+        k_mutex_unlock(&position_state_mutex);
+        return BT_GATT_ERR(BT_ATT_ERR_WRITE_NOT_PERMITTED);
+    }
     if (offset + len > sizeof(uint8_t) || len == 0) {
+        k_mutex_unlock(&position_state_mutex);
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
 
     selected_phys_layout = *(uint8_t *)buf;
+    layout_generation = atomic_get(&service_generation);
+    k_mutex_unlock(&position_state_mutex);
 
     k_work_submit(&split_svc_select_phys_layout_work);
 
@@ -205,20 +260,64 @@ BT_GATT_SERVICE_DEFINE(
                            BT_GATT_CHRC_WRITE | BT_GATT_CHRC_READ,
                            BT_GATT_PERM_WRITE_ENCRYPT | BT_GATT_PERM_READ_ENCRYPT,
                            split_svc_get_selected_phys_layout, split_svc_select_phys_layout,
-                           NULL), );
+                           NULL),
+
+);
 
 K_THREAD_STACK_DEFINE(service_q_stack, CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_STACK_SIZE);
 
 struct k_work_q service_work_q;
 
+int zmk_split_bt_queue_service_work(struct k_work *work) {
+    return k_work_submit_to_queue(&service_work_q, work);
+}
+
 K_MSGQ_DEFINE(position_state_msgq, sizeof(char[POS_STATE_LEN]),
               CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE, 4);
+
+void zmk_split_bt_service_set_enabled(bool enabled) {
+    k_mutex_lock(&position_state_mutex, K_FOREVER);
+    if (position_state_active != enabled) {
+        atomic_inc(&service_generation);
+        position_state_active = enabled;
+        memset(position_state, 0, sizeof(position_state));
+        k_msgq_purge(&position_state_msgq);
+    }
+    k_mutex_unlock(&position_state_mutex);
+}
+
+static void capture_peripheral_conn(struct bt_conn *conn, void *data) {
+    struct bt_conn **selected = data;
+    struct bt_conn_info info;
+
+    if (!*selected && bt_conn_get_info(conn, &info) == 0 &&
+        info.state == BT_CONN_STATE_CONNECTED && info.role == BT_CONN_ROLE_PERIPHERAL) {
+        *selected = bt_conn_ref(conn);
+    }
+}
+
+
 
 void send_position_state_callback(struct k_work *work) {
     uint8_t state[POS_STATE_LEN];
 
-    while (k_msgq_get(&position_state_msgq, &state, K_NO_WAIT) == 0) {
-        int err = bt_gatt_notify(NULL, &split_svc.attrs[1], &state, sizeof(state));
+    while (true) {
+        struct bt_conn *conn = NULL;
+        k_mutex_lock(&position_state_mutex, K_FOREVER);
+        if (!position_state_active || k_msgq_get(&position_state_msgq, &state, K_NO_WAIT) != 0) {
+            k_mutex_unlock(&position_state_mutex);
+            break;
+        }
+        bt_conn_foreach(BT_CONN_TYPE_LE, capture_peripheral_conn, &conn);
+        k_mutex_unlock(&position_state_mutex);
+        if (!conn) {
+            continue;
+        }
+
+        /* Notify may block: never hold the state mutex here. A dequeued snapshot
+         * may reach the old connection until disconnect, but never a new one. */
+        int err = bt_gatt_notify(conn, &split_svc.attrs[1], &state, sizeof(state));
+        bt_conn_unref(conn);
         if (err) {
             LOG_DBG("Error notifying %d", err);
         }
@@ -227,20 +326,18 @@ void send_position_state_callback(struct k_work *work) {
 
 K_WORK_DEFINE(service_position_notify_work, send_position_state_callback);
 
-int send_position_state() {
-    int err = k_msgq_put(&position_state_msgq, position_state, K_MSEC(100));
+/* Caller holds position_state_mutex; the consumer cannot run while queueing. */
+static int send_position_state(void) {
+    int err = k_msgq_put(&position_state_msgq, position_state, K_NO_WAIT);
+    if (err == -ENOMSG) {
+        LOG_WRN("Position state message queue full, popping first message and queueing again");
+        uint8_t discarded_state[POS_STATE_LEN];
+        k_msgq_get(&position_state_msgq, &discarded_state, K_NO_WAIT);
+        err = k_msgq_put(&position_state_msgq, position_state, K_NO_WAIT);
+    }
     if (err) {
-        switch (err) {
-        case -EAGAIN: {
-            LOG_WRN("Position state message queue full, popping first message and queueing again");
-            uint8_t discarded_state[POS_STATE_LEN];
-            k_msgq_get(&position_state_msgq, &discarded_state, K_NO_WAIT);
-            return send_position_state();
-        }
-        default:
-            LOG_WRN("Failed to queue position state to send (%d)", err);
-            return err;
-        }
+        LOG_WRN("Failed to queue position state to send (%d)", err);
+        return err;
     }
 
     k_work_submit_to_queue(&service_work_q, &service_position_notify_work);
@@ -349,11 +446,20 @@ int zmk_split_transport_peripheral_bt_report_event(
     const struct zmk_split_transport_peripheral_event *ev) {
     switch (ev->type) {
     case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT:
+        if (ev->data.key_position_event.position >= POS_STATE_LEN * 8) {
+            return -EINVAL;
+        }
+        k_mutex_lock(&position_state_mutex, K_FOREVER);
+        if (!position_state_active) {
+            k_mutex_unlock(&position_state_mutex);
+            return -ENODEV;
+        }
         if (ev->data.key_position_event.pressed) {
             zmk_split_bt_position_pressed(ev->data.key_position_event.position);
         } else {
             zmk_split_bt_position_released(ev->data.key_position_event.position);
         }
+        k_mutex_unlock(&position_state_mutex);
         break;
 #if ZMK_KEYMAP_HAS_SENSORS
     case ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT:
@@ -387,7 +493,10 @@ static ssize_t split_svc_run_behavior(struct bt_conn *conn, const struct bt_gatt
                                       const void *buf, uint16_t len, uint16_t offset,
                                       uint8_t flags) {
     struct zmk_split_run_behavior_payload *payload = attrs->user_data;
-    uint16_t end_addr = offset + len;
+    size_t end_addr = (size_t)offset + len;
+    if (!service_accepts_commands()) {
+        return BT_GATT_ERR(BT_ATT_ERR_WRITE_NOT_PERMITTED);
+    }
 
     LOG_DBG("offset %d len %d", offset, len);
 
@@ -395,7 +504,7 @@ static ssize_t split_svc_run_behavior(struct bt_conn *conn, const struct bt_gatt
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
 
-    memcpy(payload + offset, buf, len);
+    memcpy((uint8_t *)payload + offset, buf, len);
 
     // We run if:
     // 1: We've gotten all the position/state/param data.

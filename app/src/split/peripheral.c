@@ -8,6 +8,7 @@
 
 #include <zmk/stdlib.h>
 #include <zmk/split/transport/peripheral.h>
+#include <zmk/split/role.h>
 
 #include <drivers/behavior.h>
 #include <zmk/behavior.h>
@@ -27,11 +28,22 @@
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
-const struct zmk_split_transport_peripheral *active_transport;
+const struct zmk_split_transport_peripheral *peripheral_active_transport;
 
 int zmk_split_transport_peripheral_command_handler(
     const struct zmk_split_transport_peripheral *transport,
     struct zmk_split_transport_central_command cmd) {
+    if (!transport || transport != peripheral_active_transport) {
+        return -ENODEV;
+    }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
+    if (transport->api->get_status && !transport->api->get_status().enabled) {
+        return -ENODEV;
+    }
     LOG_DBG("");
 
     switch (cmd.type) {
@@ -74,39 +86,46 @@ int zmk_split_transport_peripheral_command_handler(
 }
 
 int zmk_split_peripheral_report_event(const struct zmk_split_transport_peripheral_event *event) {
-    if (!active_transport || !active_transport->api || !active_transport->api->report_event) {
+    if (!peripheral_active_transport || !peripheral_active_transport->api ||
+        !peripheral_active_transport->api->report_event) {
         LOG_WRN("No active transport that supports reporting events!");
         return -ENODEV;
     }
 
-    return active_transport->api->report_event(event);
+    return peripheral_active_transport->api->report_event(event);
 }
 
 static int select_first_available_transport(void) {
+    static bool retry_enable;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    if (zmk_split_role_is_central()) {
+        return -ENODEV;
+    }
+#endif
     // Transports are sorted by priority, so find the first
     // One that's available, and enable it. Any transport that
     // Doesn't support `get_status` is assumed to be always
     // available and fully connected.
     STRUCT_SECTION_FOREACH(zmk_split_transport_peripheral, t) {
         if (!t->api->get_status || t->api->get_status().available) {
-            if (active_transport == t) {
-                LOG_DBG("First available is already selected, moving on");
-                return 0;
-            }
-
-            if (active_transport && active_transport->api->set_enabled) {
-                int err = active_transport->api->set_enabled(false);
+            if (peripheral_active_transport == t) {
+                if (!retry_enable) {
+                    return 0;
+                }
+            } else if (peripheral_active_transport && peripheral_active_transport->api->set_enabled) {
+                int err = peripheral_active_transport->api->set_enabled(false);
                 if (err < 0) {
                     LOG_WRN("Error disabling previously selected split transport (%d)", err);
                 }
             }
 
-            active_transport = t;
-            int err = 0;
-            if (active_transport->api->set_enabled) {
-                err = active_transport->api->set_enabled(true);
+            // Publish before synchronous callbacks; retain failed targets for later disable.
+            peripheral_active_transport = t;
+            retry_enable = false;
+            int err = t->api->set_enabled ? t->api->set_enabled(true) : 0;
+            if (peripheral_active_transport == t) {
+                retry_enable = err < 0;
             }
-
             return err;
         }
     }
@@ -116,7 +135,7 @@ static int select_first_available_transport(void) {
 
 static int transport_status_changed_cb(const struct zmk_split_transport_peripheral *p,
                                        struct zmk_split_transport_status status) {
-    if (p == active_transport) {
+    if (p == peripheral_active_transport) {
         LOG_DBG("Peripheral at %p changed status: enabled %d, available %d, connections %d", p,
                 status.enabled, status.available, status.connections);
         if (status.connections == ZMK_SPLIT_TRANSPORT_CONNECTIONS_STATUS_DISCONNECTED) {
@@ -130,6 +149,21 @@ static int transport_status_changed_cb(const struct zmk_split_transport_peripher
 
     return 0;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+int zmk_split_peripheral_transport_refresh(void) {
+    int rc = select_first_available_transport();
+    if (rc == -ENODEV && peripheral_active_transport &&
+        peripheral_active_transport->api->set_enabled) {
+        int disable_rc = peripheral_active_transport->api->set_enabled(false);
+        peripheral_active_transport = NULL;
+        if (disable_rc < 0) {
+            return disable_rc;
+        }
+    }
+    return rc;
+}
+#endif
 
 static int peripheral_init(void) {
     STRUCT_SECTION_FOREACH(zmk_split_transport_peripheral, t) {
@@ -146,6 +180,13 @@ static int peripheral_init(void) {
 SYS_INIT(peripheral_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
 
 int split_peripheral_listener(const zmk_event_t *eh) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_DUAL_ROLE)
+    /* Both listeners are compiled in dual-role images. A runtime central
+     * handles keys locally; it must not also report them as a peripheral. */
+    if (zmk_split_role_is_central()) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+#endif
     LOG_DBG("");
     const struct zmk_position_state_changed *pos_ev;
     if ((pos_ev = as_zmk_position_state_changed(eh)) != NULL) {

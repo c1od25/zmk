@@ -228,7 +228,15 @@ static int kscan_direct_read(const struct device *dev) {
 static void kscan_direct_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = CONTAINER_OF(work, struct k_work_delayable, work);
     struct kscan_direct_data *data = CONTAINER_OF(dwork, struct kscan_direct_data, work);
-    kscan_direct_read(data->dev);
+    int err = kscan_direct_read(data->dev);
+#if CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS > 0
+    if (err) {
+        data->scan_time = k_uptime_get() + CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS;
+        k_work_reschedule(&data->work, K_MSEC(CONFIG_ZMK_KSCAN_GPIO_ERROR_RETRY_MS));
+    }
+#else
+    ARG_UNUSED(err);
+#endif
 }
 
 static int kscan_direct_configure(const struct device *dev, kscan_callback_t callback) {
