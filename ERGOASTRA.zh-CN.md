@@ -7,7 +7,7 @@
 
 > **射频性能：尚未验证射频性能是否符合预期。** 暂不对通信距离、时延、吞吐量或可靠性作出承诺。
 
-[项目主页](https://github.com/c1od25/ErgoAstra/blob/main/README.zh-CN.md) · [贡献者环境搭建](https://github.com/c1od25/ErgoAstra/blob/main/DEVELOPMENT.zh-CN.md) · [查看改动](https://github.com/c1od25/zmk/compare/268b1b1e82150460f00fd701bcd08583d5c75d29...ergoastra/product)
+[项目主页](https://github.com/c1od25/ErgoAstra/blob/main/README.zh-CN.md) · [贡献者环境搭建](https://github.com/c1od25/ErgoAstra/blob/main/doc/DEVELOPMENT.zh-CN.md) · [查看改动](https://github.com/c1od25/zmk/compare/268b1b1e82150460f00fd701bcd08583d5c75d29...ergoastra/product)
 
 本分支基于 [ZMK](https://github.com/zmkfirmware/zmk) 的 `268b1b1e` 独立维护，保留此前的上游历史，仅添加 `app/` 下的产品改动及本指南。AI 编写声明仅针对 ErgoAstra 文档。上游原有资料、基础设施与 [MIT 许可](LICENSE) 保持不变。
 

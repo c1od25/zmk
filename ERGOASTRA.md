@@ -7,7 +7,7 @@
 
 > **RF performance:** It has not been verified that radio performance meets the intended requirements. No claims are made about range, latency, throughput or reliability.
 
-[Project](https://github.com/c1od25/ErgoAstra) · [Contributor setup](https://github.com/c1od25/ErgoAstra/blob/main/DEVELOPMENT.md) · [Review the changes](https://github.com/c1od25/zmk/compare/268b1b1e82150460f00fd701bcd08583d5c75d29...ergoastra/product)
+[Project](https://github.com/c1od25/ErgoAstra) · [Contributor setup](https://github.com/c1od25/ErgoAstra/blob/main/doc/DEVELOPMENT.md) · [Review the changes](https://github.com/c1od25/zmk/compare/268b1b1e82150460f00fd701bcd08583d5c75d29...ergoastra/product)
 
 This independent branch shares the history of [ZMK](https://github.com/zmkfirmware/zmk) through `268b1b1e`. Only the product delta under `app/` and this guide are added. The AI writing notice applies to ErgoAstra documentation, not upstream materials. The branch retains upstream infrastructure and its original [MIT license](LICENSE).
 
